@@ -10,7 +10,7 @@ swift build -c release
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Fonts" "$APP/Contents/Resources/RouterScripts"
 cp .build/release/HappRouter "$APP/Contents/MacOS/HappRouter"
 cp Scripts/routerctl.py "$APP/Contents/Resources/routerctl.py"
-for name in mode.sh expiry-check.sh probe-nodes.lua usage-sample.lua dns-relay.lua node-helper.lua switch-node.sh diagnostic-backup.sh happ-ss.init happ-ss.nft; do
+for name in mode.sh expiry-check.sh probe-nodes.lua usage-sample.lua dns-relay.lua node-helper.lua switch-node.sh diagnostic-backup.sh router-event.sh happ-ss.init happ-ss.nft happ-sing.init happ-sing-failover.sh happ-sing-delayed-start.sh; do
   cp "Scripts/$name" "$APP/Contents/Resources/RouterScripts/$name"
 done
 rm -f "$APP/Contents/Resources/Fonts/QurovaDEMO-Medium.otf"
@@ -28,8 +28,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.dadebay.HappRouter</string>
 <key>CFBundleName</key><string>HappRouter</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.4</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

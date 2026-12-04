@@ -12,5 +12,6 @@ chain happvpn_tcp {
 
 chain happvpn_guard {
     type filter hook forward priority filter - 1; policy accept;
+    iifname "br-lan" ether saddr != 6c:1f:f7:17:eb:39 meta l4proto udp reject with icmpx type port-unreachable
     iifname "br-lan" ether saddr != 6c:1f:f7:17:eb:39 drop
 }

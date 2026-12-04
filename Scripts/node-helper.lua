@@ -33,8 +33,8 @@ if arg[1] == "rank" then
     os.exit(#candidates > 0 and 0 or 1)
 end
 
-if arg[1] ~= "check" then
-    io.stderr:write("usage: node-helper.lua {rank|check PORT}\n")
+if arg[1] ~= "check" and arg[1] ~= "check-ms" then
+    io.stderr:write("usage: node-helper.lua {rank|check|check-ms PORT}\n")
     os.exit(2)
 end
 
@@ -43,6 +43,7 @@ if not port or port < 1 or port > 65535 then os.exit(2) end
 local socket = require("socket")
 local client = assert(socket.tcp())
 client:settimeout(10)
+local started = socket.gettime()
 
 local function verify()
     assert(client:connect("127.0.0.1", port))
@@ -80,4 +81,8 @@ if not ok then
     io.stderr:write(tostring(result), "\n")
     os.exit(1)
 end
-print(result)
+if arg[1] == "check-ms" then
+    print(result .. "\t" .. math.floor((socket.gettime() - started) * 1000 + 0.5))
+else
+    print(result)
+end

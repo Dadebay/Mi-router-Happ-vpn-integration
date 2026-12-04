@@ -24,7 +24,7 @@ case "${1:-}" in
   vpn)
     [ "$(cat "$MODE_FILE" 2>/dev/null || true)" = vpn ] && exit 0
     [ -s "$NFT_BACKUP" ] || { echo 'VPN firewall backup missing' >&2; exit 1; }
-    netstat -lnt | grep -q ':12345 ' || { echo 'Shadowsocks redirector is not running' >&2; exit 1; }
+    netstat -lnt | grep -q ':12345 ' || { echo 'VPN redirector is not running' >&2; exit 1; }
     # The nftables guard blocks direct forwarding for Wi-Fi clients. Keep
     # forwarding enabled so the Mac's wired connection can stay online.
     uci set "$FORWARDING=1"

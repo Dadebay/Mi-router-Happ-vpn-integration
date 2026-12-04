@@ -1,64 +1,39 @@
 # HappRouter
 
-Xiaomi Mi Router 4C üzerindeki OpenWrt/Shadowsocks VPN için macOS kontrol paneli.
+macOS kontrol paneli ve Xiaomi Mi Router 4C üzerindeki OpenWrt VPN kurulumu.
 
-Android için router'a doğrudan SSH ile bağlanan VPN yönetimi APK'sı da `android/` içinde bulunur. Kurulum ve telefon eşleştirme adımları için [Android kılavuzuna](android/README.md) bakın.
+## Güncel kurulum (2 Aralık 2026)
 
-## Durum
+- 2 Aralık kontrolünde yeni YandexPasarGuard aboneliğindeki Shadowsocks ve Hysteria2 profilleri router üzerinde doğrulandı. Shadowsocks etkin; Hysteria2 otomatik geçişte ikinci sıradadır. Altı Hysteria2 adı aynı sunucu yapılandırmasına işaret eder, dolayısıyla bağımsız altı yedek değildir. Çıkış IP testi ile YouTube ve Google HTTP 204 testleri başarılıydı. Abonelikteki 12 VLESS profili bu kurulumun yedek ekleme akışına dahil değil. Sağlayıcı bitiş tarihi bildirmiyor (`expire=0`).
+- Router, OpenWrt 24.10.5 üzerinde squashfs içine yerleştirilmiş Sing-box istemcisiyle Hysteria2 ve Shadowsocks kullanır. Bu yerleşim, 64 MB RAM'li cihazda istemcinin geçici belleğe açılıp sonlanmasını önler.
+- 26 Kasım kontrolünde Hey aboneliğindeki **London** Hysteria2, **Atlanta**, **Miami**, **Seattle** Shadowsocks 2022 ve güncel **Manchester** Hysteria2 profilleri router üzerinden doğrulandı. London etkin; yedek sırası Atlanta, Miami, Seattle, Manchester. Eski Manchester ile GlobalXM Shadowsocks artık çıkış vermediğinden otomatik sıradan çıkarıldı; dosyaları kurtarma için saklandı. [happ-sing-failover.sh](Scripts/happ-sing-failover.sh) iki dakikada bir çıkışı kontrol eder ve üst üste üç başarısız kontrolden sonra çalışan yedeğe geçer. Tümü çalışmazsa VPN koruması doğrudan WAN çıkışını engeller.
+- Açılışta etkin sunucu üç çıkış testini geçemezse yedek araması hemen başlar. Normal kullanımda denetim iki dakikada bir sürer. Güncel abonelik `Subscription-Userinfo` başlığında bitiş tarihi bildirmiyor; bu bir haftalık erişim garantisi değildir.
+- Router çıkışından `api.ipify.org` IP yanıtı alındı. YouTube ve Google bağlantı uçları HTTP 204 döndürdü; altı eşzamanlı YouTube isteği de başarılıydı. Android telefonda gerçek video oynatma testini kullanıcı yapacak.
+- Wi-Fi `Asus2.0`, 2,4 GHz kanal **11**, 20 MHz. Önceki kanal 1 güçlü komşu ağla çakışıyordu. Kablo portları 100 Mbps tam çift yönlü çalışıyor. VPN durursa kablosuz istemcilerin doğrudan WAN'a çıkmasını güvenlik duvarı engeller.
+- Fastly aboneliğinin sekiz Hysteria2 profili ve eski VLESS ile Shadowsocks 2022 profilleri özel router dosyalarında bulunur. İlk Fastly profilleri router üzerinden doğrulanmadığından otomatik geçiş listesinde yer almaz. Abonelik bağlantıları ve parolalar depoya eklenmez.
 
-- VPN durumu ve router'ın Wi-Fi istemcileriyle aynı IPv4 yolu üzerinden gerçek çıkış IP testi
-- Wi-Fi veri sayaçları, bağlı cihazların yerel IPv4 adresleri ve doğrulanan ortak VPN çıkış IPv4 adresi
-- Kayıtlı Shadowsocks sunucuları, TCP gecikme ölçümleri, elle seçim ve otomatik seçim
-- Happ uygulamasından kopyalanan sunucu JSON'unu, `ss://` bağlantısını veya Shadowsocks içeren HTTPS aboneliğini kontrol etme ve router'a kurma
-- Abonelik bitiş tarihi ve süre dolunca doğrudan internete geçiş görevi
-- Genel Bakış, VPN Ayarları, Router ve Cihazlar için ayrı gezinme sayfaları
-- Router sayfasından VPN/doğrudan internet modu arasında elle geçiş
-- Router sayfasında canlı CPU ve RAM kullanımı
-- Router sayfasında mevcut OpenWrt/Shadowsocks kurulumunun yardımcı dosyalarını ve zamanlayıcılarını tek düğmeyle yükleme; VPN sayfasında test hatası ve servis günlüklerini görüntüleme
-- Router üzerinde her gün yapılandırma ve tanı yedeği alma; son 30 günün günlüklerini uygulamada okuma ve dışa aktarma
+## Uygulama
 
-**Kurulum düğmesinin kapsamı:** Mac ile LAN üzerinden erişilen, SSH anahtarı tanıtılmış Xiaomi 4C üzerinde mevcut OpenWrt/Shadowsocks temelini denetler; yardımcı betikleri, servis dosyasını ve cron görevlerini yeniden yükler. İlk firmware kurulumu, SSH anahtarı tanıtma ve Shadowsocks paketlerinin yüklenmesi bu düğmenin kapsamı dışındadır. Eksik ön koşullar uygulamada açık hata olarak gösterilir. Kurulum sırasında mevcut sunucu profili ve internet modu korunur.
-- Cihazlar sayfasında bağlı Wi-Fi cihazlarının bugünkü toplam indirmesi, cihaz başına indirme hızı ve internet engeli
-- Kaydedilen Sistem / Açık / Koyu görünüm seçimi ve mavi ana renk
+Release sürümü **1.4**, [HappRouter.app](</Users/dadebay/Desktop/HappRouter.app>) ile masaüstünden açılır. Aynı sürüm `~/Applications/HappRouter.app` konumundadır.
 
-**13 Ekim 2026 çalışan router sürümü:** Happ uygulamasından alınan Shadowsocks sunucu profili, Xiaomi Mi Router 4C üzerinde `ss-local` ve `ss-redir` ile çalışıyor. Router yeniden başlatıldıktan sonra servis otomatik açıldı. Android telefon `HappVPN` Wi-Fi ağına bağlandığında çıkış IP'si `78.232.59.122` olarak ve YouTube erişimiyle doğrulandı. DNS istekleri VPN içinden iletiliyor. `Scripts/happ-ss.init`, `Scripts/happ-ss.nft` ve `Scripts/mode.sh` bu çalışan yönlendirme düzeninin kaynak dosyalarıdır.
+VPN Ayarları sayfasında Hysteria2 içeren HTTPS abonelikleri veya `hysteria2://` bağlantıları eklenebilir. **Sunucuları getir** profilleri listeler; **En uygun sunucuyu bul** router çıkışını test eder ve kayıtlı profili geri yükler. **Router'a kur** çalışan adayları doğrulayıp kaydeder. **Yedek abonelik ekle** alanı karışık Hysteria2/Shadowsocks aboneliğinden router çıkışı doğrulanmış profilleri mevcut listenin sonuna ekler; çalışan profili değiştirmez. **VPN'i çalıştır** mevcut kayıtlı profili başlatır. Sunucu listesindeki ms değerleri son başarılı router çıkış testlerinin süresidir; canlı hız göstergesi değildir. Uygulama router'a `192.168.1.1` üzerinden SSH ile bağlanır; Mac kapalıyken router VPN'i kendi başına sürdürür.
 
-**Güncel sunucu durumu:** Yeni HTTPS aboneliğindeki Shadowsocks profili ayrı bir SOCKS dinleyicisinde test edildi, ardından router'a kuruldu. Kurulum sonrası router VPN modunda; kurulu profilin gerçek HTTPS çıkış testi `78.232.60.20` IP'sini döndürdü. FlyFrog'un şifreli `happ://crypt5` aboneliği Happ içinde sunucu ayarlarını gizliyor. FlyFrog'dan router uyumlu Shadowsocks bağlantısı veya sunucu JSON'u alınmadan bu abonelik router'a yüklenemez.
+**Router yardımcılarını güncelle** düğmesi betikleri ve zamanlayıcıları günceller; firmware veya abonelik profillerini değiştirmez. Abonelik bitiş tarihi bilinmiyorsa boş bırakılabilir. Tarih kaydedilirse süre dolduğunda normal internet moduna geçiş görevi çalışır.
 
-Sunucu parolası yalnızca router'daki `/etc/happvpn/ss-client.json` dosyasında tutulur; bu depoda bulunmaz. Güvenlik duvarındaki `6c:1f:f7:17:eb:39` MAC adresi kurulum sırasında Mac'in kablolu bağlantısını doğrudan internette tutmak için ayrılmıştır. Başka kurulumda bu adres uyarlanmalıdır. VPN yönlendiricisi durursa Wi-Fi istemcileri doğrudan WAN'a çıkamaz. Abonelik bitişini denetleyen mevcut görev, süre dolduğunda doğrudan moda geçer.
+### Başka ofise taşıma ve tanı
 
-macOS uygulamasında eklenen tüm Shadowsocks profilleri birlikte listelenir. Router profillerin TCP gecikmesini ölçer; en düşük gecikmeliden başlayarak gerçek VPN çıkışını doğrular. İlk çalışan aday etkinleştirilir, bütün profiller router'a kaydedilir ve otomatik seçim açık kalır. Kurulum sonrası test başarısızsa önceki profil geri yüklenir. Çalışan sürümün Git etiketi `working-router-vpn-2026-10-13`.
+Router'ın WAN bağlantısı DHCP kullanır. Yeni ofisin internet kablosu WAN portuna takıldığında DHCP üzerinden adres ve çıkış rotası alırsa VPN, WAN hazır olana kadar bekleyip kendi kendine başlar. Mac'in Asus2.0 Wi-Fi ağına veya router LAN portuna bağlı olması ve `192.168.1.1` adresine ulaşması gerekir. Yeni ofisin WAN ağı da `192.168.1.0/24` ise router LAN'ıyla adres çakışır; tanı raporu bunu belirtir ve LAN ağının değiştirilmesi gerekir.
 
-Shadowsocks sunucuları için TCP erişim testi 30 dakikada bir çalışır. Otomatik mod, kayıtlı profiller arasından en düşük gecikmeli erişilebilir sunucuyu dener ve SOCKS üzerinden çıkış IP yanıtı aldıktan sonra geçer; yeni bağlantı doğrulanmazsa önceki profil geri yüklenir. Kullanıcı bir sunucuyu elle seçerse otomatik geçiş durur; **Otomatiğe dön** ile yeniden açılır. TCP gecikmesi gerçek VPN hızını göstermez. `n/a`, TCP bağlantısının kurulamadığını veya ölçümün bulunmadığını gösterir. Ülke bayrakları sağlayıcının etiketidir, fiziksel konum kanıtı değildir. Hysteria ve VLESS profilleri bu router sürümünde seçilemez.
-
-## Kullanım
-
-Uygulama router'a `192.168.1.1` adresinden SSH ile bağlanır. Yerel SSH anahtarını `~/.happ-router` altında kullanır. Mac'in Wi-Fi ayarlarını değiştirmez. Router'daki VPN ve süre dolumu görevi Mac kapalıyken çalışır.
-
-Happ macOS uygulamasında çalışan Shadowsocks sunucusunu seçip **Copy Server JSON** komutunu kullan. HappRouter'da sırayla **Yapıştır**, **Sunucuları getir**, **En uygun sunucuyu bul** ve başarılıysa **Tüm sunucuları kur** düğmelerini kullan. Sunucuları getirmek yalnızca profilleri okur; bağlantı testi kurulu VPN'i değiştirmeden adayları sırayla doğrular. Kurulum sırasında seçim yeniden doğrulanır. İki HTTPS aboneliği için adresleri ayrı alanlara yapıştır; desteklenen bütün Shadowsocks sunucuları tek listede kaydedilir ve otomatik seçim hepsini değerlendirir. Tek profil alanında birden fazla `ss://` bağlantısı da kullanılabilir. Şifreli `happ://crypt5` bağlantıları doğrudan çözülemez; Happ içinden sunucu JSON'u alınmalıdır. Yalnızca VLESS veya Hysteria profilleri içeren abonelikler bu router üzerinde desteklenmez.
+**Tanı ve Günlükler** sayfası router, WAN, VPN servisi ve VPN çıkışını ayrı gösterir. **Tanıyı yenile** güncel durumu ve son sistem olaylarını okur. **Raporu kopyala/kaydet** sorun giderme raporu hazırlar; abonelik parolaları rapora eklenmez. Router erişilemiyorsa Mac yönlendirmesi ve SSH hatası yine raporlanır. Router üzerindeki `/etc/happvpn/events.log` sınırlı boyutta tutulur ve güç kesintisinden sonra da kalır. Günlük tanı yedeği, aktif Sing-box yapılandırmasını, doğrulanmış sunucu sırasını, profil dosyalarını ve OpenWrt ayarlarını kök kullanıcıya özel arşive kaydeder.
 
 ## Geliştirme
 
 ```sh
+python3 -m unittest discover -s Tests
 swift build -c release
-python3 -m py_compile Scripts/routerctl.py
 ./Scripts/build-app.sh
 ```
 
-Uygulamayı paketlerken `Scripts/routerctl.py` ve `Scripts/RouterScripts` kaynaklarını ekleyin. `Scripts/build-app.sh` bunu yapar. Gilroy fontlarını kullanıcıya ait yerel font klasöründen paketleyin; lisanslı font dosyaları depoda bulunmaz.
+Uygulama kaynakları [main.swift](Sources/HappRouterApp/main.swift), SSH denetleyicisi [routerctl.py](Scripts/routerctl.py), router servis betikleri `Scripts/` altındadır. Özel SSH anahtarı ve firmware geri dönüş yedekleri `~/.happ-router/backups/` altında tutulur. Gilroy fontları yerel kullanıcı klasöründen paketlenir; depoda bulunmaz.
 
-Girilen abonelikler uygulamada Keychain'de, aktif sunucu parolası router'da yalnızca root erişimli dosyada saklanır. VPN kimlik bilgileri ve özel SSH anahtarı bu depoya eklenmez. Veri sayaçları aylık fatura miktarı değildir; router yeniden başladığında sıfırlanır.
-
-Uygulama, VPN modu açıldığında dış IPv4 adresini router'ın SOCKS çıkışından ölçer. Ölçüm başarısızsa önceki IP'yi güncelmiş gibi göstermez; Cihazlar sayfasındaki yerel IPv4 adresleri ise DHCP ve router komşu tablosundan bağımsız okunur. TCP gecikmesi tek başına çalışan internet çıkışını doğrulamaz.
-
-Tanı yedeği router'da `/etc/happvpn/backups/YYYY-MM-DD.tar.gz` olarak root erişimiyle saklanır. Ağ ve VPN yapılandırmaları da arşivde bulunduğundan arşivler gizli tutulmalıdır. Uygulama yalnızca tanı metnini gösterir veya dışa aktarır; VPN parolasını dışa aktarmaz. Görev her gün router UTC saatiyle 00:05'te çalışır, eski arşivleri 30 gün sonunda kaldırır, en fazla 30 arşiv ve toplam 384 KB tutar; overlay boş alanı 512 KB altına düşecekse en eskileri siler veya yeni yedeği atlar.
-
-## Sınırlar
-
-Router 64 MB RAM ve tek çekirdekli. Xray/VLESS yolu bu cihazda açılışta takıldığı için çalışan bağlantıda Shadowsocks-libev kullanılır. `ss-local`, `ss-redir` ve DNS relay servisi açılışta procd tarafından başlatılır. Süre dolumu sonrası doğrudan internet geçişi kuruldu, ancak uçtan uca test edilmedi.
-
-Elle doğrudan internet ve VPN moduna geçiş router'da doğrulandı; geçişten sonra VPN çıkış IP'si tekrar başarıyla ölçüldü. Telefonla doğrudan mod trafik testi ayrıca yapılmalıdır.
-
-Wi-Fi cihaz sayaçları router’da dakikada bir toplanır. Anlık indirme hızı uygulama açıkken ardışık 10 saniyelik okumaların farkından hesaplanır. Günlük toplam Ashgabat gününe göredir; router sayaç dosyasını saatte bir kalıcı depoya yazar. Elektrik kesintisinde en fazla yaklaşık bir saatlik toplam kaybolabilir. Kablolu cihaz başına sayaç henüz yoktur. Wi-Fi cihazının yerel ağ trafiği de kablosuz sayaçlara dahil olabilir.
-
-Cihaz engeli MAC adresine göre VPN ve doğrudan internet trafiğini durdurur; router yönetim erişimi açık kalır. Engelli cihaz Wi-Fi ağına bağlı görünmeye devam edebilir. Çevrimdışı olsa bile Cihazlar sayfasından engeli kaldırılabilir. Telefonun özel/rastgele MAC adresi değişirse yeni adrese ayrıca engel koymak gerekir.
+Router'ın CPU'su tek çekirdeklidir. Hysteria2 bağlantı testi başarılı olsa da gerçek video hızı, sunucu ve internet hattına bağlıdır; telefon testi sonucu ayrıca gözlenmelidir. Wi-Fi hızını değerlendirirken önce router'a yerel bağlantıyı, sonra VPN üzerinden interneti ayrı ayrı ölçmek gerekir.

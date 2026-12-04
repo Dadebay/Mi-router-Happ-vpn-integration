@@ -14,17 +14,23 @@ find "$BACKUP_DIR" -maxdepth 1 -type f -name '*.tar.gz' -mtime +29 -exec rm -f {
 
 work=$(mktemp -d /tmp/happvpn-backup.XXXXXX)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-mkdir -p "$work/happvpn/profiles" "$work/openwrt"
+mkdir -p "$work/happvpn/profiles" "$work/happvpn/hy2-profiles" "$work/openwrt"
 
-for name in ss-client.json nodes.json mode expires-at selection-mode active-outbound blocked-macs; do
+for name in ss-client.json sing-box.json nodes.json hy2-priority mode expires-at selection-mode active-outbound blocked-macs happvpn.nft.vpn.ss; do
     [ ! -f "/etc/happvpn/$name" ] || cp "/etc/happvpn/$name" "$work/happvpn/$name"
 done
 for file in /etc/happvpn/profiles/ss-*.json; do
     [ ! -f "$file" ] || cp "$file" "$work/happvpn/profiles/"
 done
+for file in /etc/happvpn/hy2-profiles/hy2-*.json /etc/happvpn/hy2-profiles/ss-*.json; do
+    [ ! -f "$file" ] || cp "$file" "$work/happvpn/hy2-profiles/"
+done
 for name in network wireless firewall dhcp; do
     [ ! -f "/etc/config/$name" ] || cp "/etc/config/$name" "$work/openwrt/$name"
 done
+[ ! -f /etc/nftables.d/happvpn.nft ] || cp /etc/nftables.d/happvpn.nft "$work/openwrt/happvpn.nft"
+[ ! -f /etc/crontabs/root ] || cp /etc/crontabs/root "$work/openwrt/crontabs-root"
+[ ! -f /etc/rc.local ] || cp /etc/rc.local "$work/openwrt/rc.local"
 
 {
     printf 'UTC: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -35,6 +41,9 @@ done
     printf 'secim: '; cat /etc/happvpn/selection-mode 2>/dev/null || true; printf '\n'
     printf 'aktif: '; cat /etc/happvpn/active-outbound 2>/dev/null || true; printf '\n'
     netstat -lnt 2>/dev/null | grep -E ':1080 |:12345 ' || true
+    printf '\n== WAN durumu ==\n'
+    ifstatus wan 2>/dev/null | grep -E '"(up|proto|address|gateway)"' | head -n 12 || true
+    ip -4 route show default 2>/dev/null || true
     printf '\n== Kaynaklar ==\n'
     cat /proc/uptime
     grep -E 'MemTotal:|MemAvailable:' /proc/meminfo || true
@@ -46,7 +55,9 @@ done
     printf '\n== Bugunku cihaz kullanimi ==\n'
     tail -n 60 /tmp/happvpn/usage-today.tsv 2>/dev/null || true
     printf '\n== VPN olaylari ==\n'
-    logread 2>/dev/null | grep -E 'happvpn|happ-ss|ss-local|ss-redir' | tail -n 80 || true
+    tail -n 100 /etc/happvpn/events.log 2>/dev/null || true
+    printf '\n== Gecici sistem olaylari ==\n'
+    logread 2>/dev/null | grep -E 'happvpn|happ-sing|sing-box|dns-relay|netifd' | grep -v 'cron.err crond' | tail -n 40 || true
 } > "$work/diagnostics.txt"
 
 tar -czf "$work/snapshot.tar.gz" -C "$work" diagnostics.txt happvpn openwrt

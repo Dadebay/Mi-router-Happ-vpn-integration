@@ -24,6 +24,8 @@ private struct Device: Decodable, Identifiable {
     let type: String?
     let uploaded: Int64?
     let downloaded: Int64?
+    let wifiLinkMbps: Double?
+    let wifiSignalDbm: Int?
     let uploadToday: Int64?
     let downloadToday: Int64?
     var id: String { mac }
@@ -34,6 +36,7 @@ private struct Node: Decodable, Identifiable {
     let name: String
     let address: String?
     let country: String?
+    let `protocol`: String?
     let alive: Bool?
     let delay: Double?
     let lastTry: Int?
@@ -56,6 +59,8 @@ private struct RouterStatus: Decodable {
     let memoryTotalBytes: Int64?
     let wifi: ByteCounter
     let wan: ByteCounter
+    let wanUp: Bool?
+    let wanIPv4: String?
     let vpnBytes: ByteCounter?
     let devices: [Device]
     let blockedMACs: [String]
@@ -64,6 +69,7 @@ private struct RouterStatus: Decodable {
     let best: String
     let fallback: Bool
     let activeOutbound: String
+    let singBackend: Bool?
     let selectionMode: String?
     let metricsAvailable: Bool
     let expiresAt: Int
@@ -134,6 +140,7 @@ private enum Backend {
 private enum SecretStore {
     private static let service = "HappRouter.subscription"
     private static let additionalService = "HappRouter.additionalSubscription"
+    private static let backupService = "HappRouter.backupSubscription"
     private static func read(service: String) -> String {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service,
@@ -156,8 +163,10 @@ private enum SecretStore {
     }
     static func read() -> String { read(service: service) }
     static func readAdditional() -> String { read(service: additionalService) }
+    static func readBackup() -> String { read(service: backupService) }
     static func write(_ value: String) { write(value, service: service) }
     static func writeAdditional(_ value: String) { write(value, service: additionalService) }
+    static func writeBackup(_ value: String) { write(value, service: backupService) }
 }
 
 private enum Tone {
@@ -195,8 +204,10 @@ private final class DashboardModel: ObservableObject {
     @Published var selectedNodeTag = ""
     @Published var candidateExitIP: String?
     @Published var candidateError: String?
+    @Published var profileError: String?
     @Published var subscription = SecretStore.read()
     @Published var additionalSubscription = SecretStore.readAdditional()
+    @Published var backupSubscription = SecretStore.readBackup()
     @Published var showSubscription = false
     @Published var busy = false
     @Published var message = "Router bağlantısı kontrol ediliyor…"
@@ -208,6 +219,7 @@ private final class DashboardModel: ObservableObject {
     @Published var exitChecking = false
     @Published var exitTestedAt: Date?
     @Published var logs = ""
+    @Published var logBusy = false
     @Published var backups: [BackupInfo] = []
     @Published var selectedBackupDate = ""
     @Published var backupLog = ""
@@ -217,7 +229,7 @@ private final class DashboardModel: ObservableObject {
     private var exitProbeKey: String?
     @Published var helperUpdate: HelperUpdateState = .idle
     @Published var deviceRates: [String: Double] = [:]
-    @Published var expiration = Calendar.current.date(from: DateComponents(year: 2026, month: 11, day: 6)) ?? Date()
+    @Published var expiration = Calendar.current.date(byAdding: .day, value: 30, to: Date()) ?? Date()
     private var refreshing = false
     private var expiryLoaded = false
     private var previousDevices: [String: (bytes: Int64, at: Date)] = [:]
@@ -253,6 +265,8 @@ private final class DashboardModel: ObservableObject {
                 let result = try JSONDecoder().decode(BackendResult.self, from: data)
                 guard result.ok else {
                     reachable = false
+                    exitIP = nil
+                    exitProbeKey = nil
                     notify(result.error ?? "Router durumu okunamadı", .error)
                     return
                 }
@@ -268,7 +282,8 @@ private final class DashboardModel: ObservableObject {
                     }
                     previousDevices[device.mac] = (received, now)
                 }
-                if status?.activeOutbound != newStatus.activeOutbound || status?.mode != newStatus.mode {
+                if status?.activeOutbound != newStatus.activeOutbound ||
+                    status?.mode != newStatus.mode || status?.wanIPv4 != newStatus.wanIPv4 {
                     exitIP = nil
                     exitError = nil
                     exitTestedAt = nil
@@ -283,6 +298,8 @@ private final class DashboardModel: ObservableObject {
                 }
                 if newStatus.mode == "direct" {
                     notify("Normal internet paylaşılıyor", .info)
+                } else if newStatus.wanUp == false {
+                    notify("WAN bağlantısı hazır değil", .warning)
                 } else if newStatus.vpnRunning {
                     notify("Router çalışıyor", .success)
                 } else {
@@ -290,13 +307,16 @@ private final class DashboardModel: ObservableObject {
                 }
             } catch {
                 reachable = false
+                exitIP = nil
+                exitProbeKey = nil
                 notify("Router'a bağlanılamadı: \(String(reflecting: error))", .error)
             }
         }
     }
 
     func measureExitIfNeeded() {
-        guard let status, status.mode == "vpn", status.vpnRunning else { return }
+        guard let status, status.mode == "vpn", status.vpnRunning,
+              status.wanUp != false else { return }
         let key = status.activeOutbound
         guard exitProbeKey != key, !exitChecking else { return }
         test(automatic: true)
@@ -363,6 +383,36 @@ private final class DashboardModel: ObservableObject {
         }
     }
 
+    func appendBackup() {
+        let source = backupSubscription.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty, !busy else { return }
+        busy = true
+        serverActionError = nil
+        notify("Yeni abonelikte router üzerinden çalışan yedek aranıyor…")
+        Task {
+            defer { busy = false }
+            do {
+                let data = try await Task.detached(priority: .utility) {
+                    try Backend.run("append-backup", input: source)
+                }.value
+                let result = try JSONDecoder().decode(BackendResult.self, from: data)
+                if result.ok {
+                    SecretStore.writeBackup(source)
+                    notify(result.note ?? "Yedek sunucu eklendi", .success)
+                    busy = false
+                    refresh()
+                } else {
+                    let detail = result.error ?? "Yedek eklenemedi."
+                    serverActionError = detail
+                    notify(detail, .error)
+                }
+            } catch {
+                serverActionError = error.localizedDescription
+                notify(error.localizedDescription, .error)
+            }
+        }
+    }
+
     func install() {
         busy = true
         helperUpdate = .running
@@ -386,7 +436,10 @@ private final class DashboardModel: ObservableObject {
     }
 
     func loadLogs() {
+        guard !logBusy else { return }
+        logBusy = true
         Task {
+            defer { logBusy = false }
             do {
                 let data = try await Task.detached(priority: .utility) { try Backend.run("logs") }.value
                 let result = try JSONDecoder().decode(BackendResult.self, from: data)
@@ -482,6 +535,7 @@ private final class DashboardModel: ObservableObject {
         selectedNodeTag = ""
         candidateExitIP = nil
         candidateError = nil
+        profileError = nil
         notify("Sunucu profilleri okunuyor…")
         Task {
             defer { busy = false }
@@ -494,10 +548,17 @@ private final class DashboardModel: ObservableObject {
                     selectedNodeTag = ""
                     candidateExitIP = nil
                     candidateError = nil
+                    profileError = nil
                     saveProfiles()
                     notify("\(result.count ?? 0) sunucu getirildi. En uygun bağlantıyı test edin.", .info)
-                } else { notify(result.error ?? "Profil okunamadı", .error) }
-            } catch { notify(error.localizedDescription, .error) }
+                } else {
+                    profileError = result.error ?? "Profil okunamadı"
+                    notify(profileError!, .error)
+                }
+            } catch {
+                profileError = error.localizedDescription
+                notify(profileError!, .error)
+            }
         }
     }
 
@@ -537,12 +598,10 @@ private final class DashboardModel: ObservableObject {
 
     func apply() {
         let profile = profileInput
+        guard !busy else { return }
         guard !profile.isEmpty else { notify("Sunucu profilini girin", .warning); return }
-        guard candidateExitIP != nil else {
-            notify("Önce en uygun sunucunun bağlantısını test edin.", .warning)
-            return
-        }
         busy = true
+        profileError = nil
         notify("Tüm sunucular router'a kaydediliyor; en uygun bağlantı yeniden doğrulanıyor…")
         Task {
             defer { busy = false }
@@ -554,6 +613,7 @@ private final class DashboardModel: ObservableObject {
                 let result = try JSONDecoder().decode(BackendResult.self, from: data)
                 if result.ok {
                     saveProfiles()
+                    profileError = nil
                     exitIP = result.exitIP
                     exitError = nil
                     exitTestedAt = Date()
@@ -563,9 +623,16 @@ private final class DashboardModel: ObservableObject {
                     selectedNodeTag = ""
                     candidateExitIP = nil
                     candidateError = nil
+                    busy = false
                     refresh()
-                } else { notify(result.error ?? "Kurulum başarısız", .error) }
-            } catch { notify(error.localizedDescription, .error) }
+                } else {
+                    profileError = result.error ?? "Kurulum başarısız"
+                    notify(profileError!, .error)
+                }
+            } catch {
+                profileError = error.localizedDescription
+                notify(profileError!, .error)
+            }
         }
     }
 
@@ -577,6 +644,7 @@ private final class DashboardModel: ObservableObject {
         if additional { additionalSubscription = value } else { subscription = value }
         previewNodes = []
         selectedNodeTag = ""
+        profileError = nil
         notify("Adres yapıştırıldı. Şimdi sunucuları getirin.")
     }
 
@@ -601,7 +669,7 @@ private final class DashboardModel: ObservableObject {
     }
 
     func changeMode(_ mode: String) {
-        guard mode == "vpn" || mode == "direct" else { return }
+        guard !busy, mode == "vpn" || mode == "direct" else { return }
         busy = true
         notify("Router internet modu değiştiriliyor…")
         Task {
@@ -613,6 +681,7 @@ private final class DashboardModel: ObservableObject {
                 let result = try JSONDecoder().decode(BackendResult.self, from: data)
                 if result.ok {
                     notify(mode == "vpn" ? "VPN modu açıldı" : "Normal internet paylaşımı açıldı", .success)
+                    busy = false
                     refresh()
                 } else {
                     notify(result.error ?? "Mod değiştirilemedi", .error)
@@ -907,7 +976,7 @@ private struct ModeCard: View {
 // MARK: - Sayfalar
 
 private enum AppPage: String, CaseIterable, Identifiable {
-    case overview, vpn, router, devices
+    case overview, vpn, router, devices, diagnostics
     var id: Self { self }
     var title: String {
         switch self {
@@ -915,6 +984,7 @@ private enum AppPage: String, CaseIterable, Identifiable {
         case .vpn: "VPN Ayarları"
         case .router: "Router"
         case .devices: "Cihazlar"
+        case .diagnostics: "Tanı ve Günlükler"
         }
     }
     var symbol: String {
@@ -923,6 +993,7 @@ private enum AppPage: String, CaseIterable, Identifiable {
         case .vpn: "shield"
         case .router: "wifi.router"
         case .devices: "laptopcomputer.and.iphone"
+        case .diagnostics: "stethoscope"
         }
     }
 }
@@ -968,6 +1039,7 @@ private struct ContentView: View {
                     case .vpn: vpnPage
                     case .router: routerPage
                     case .devices: devicesPage
+                    case .diagnostics: diagnosticsPage
                     }
                 }
                 .frame(maxWidth: page == .devices ? 760 : 940, alignment: .leading)
@@ -992,7 +1064,7 @@ private struct ContentView: View {
             Button("Normal interneti aç", role: .destructive) { model.changeMode("direct") }
             Button("Vazgeç", role: .cancel) {}
         } message: {
-            Text("VPN kapanır; HappVPN ağındaki tüm cihazlar gerçek IP adresiyle internete çıkar.")
+            Text("VPN kapanır; Asus2.0 ağındaki tüm cihazlar gerçek IP adresiyle internete çıkar.")
         }
         .sheet(isPresented: $showHelpersSheet) { helperUpdateSheet }
     }
@@ -1009,7 +1081,8 @@ private struct ContentView: View {
                     .background(Theme.accent.gradient, in: RoundedRectangle(cornerRadius: 11))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("HappRouter").font(AppFont.bold(15))
-                    Text("Mi Router 4C").font(AppFont.regular(11)).foregroundStyle(.secondary)
+                    Text("Mi Router 4C · Sürüm 1.4")
+                        .font(AppFont.regular(11)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }
@@ -1158,13 +1231,13 @@ private struct ContentView: View {
 
     private var heroDetail: String {
         if model.reachable == false {
-            return "Mac'in router'ın LAN portuna ya da HappVPN Wi-Fi ağına bağlı olduğundan emin ol. Bağlantı gelince bu ekran kendiliğinden güncellenir."
+            return "Mac'in router'ın LAN portuna ya da Asus2.0 Wi-Fi ağına bağlı olduğundan emin ol. Bağlantı gelince bu ekran kendiliğinden güncellenir."
         }
         if model.status == nil { return "Router'dan durum bilgisi bekleniyor." }
-        if isDirect { return "HappVPN ağındaki cihazlar VPN kullanmadan, gerçek IP adresiyle internete çıkıyor." }
+        if isDirect { return "Asus2.0 ağındaki cihazlar VPN kullanmadan, gerçek IP adresiyle internete çıkıyor." }
         if model.exitError != nil { return "Router VPN servisi açık, fakat internet çıkışı son testte doğrulanamadı." }
         return vpnRunning
-            ? "HappVPN cihazlarının internette görünen IPv4 adresi aşağıda ölçülür."
+            ? "Asus2.0 cihazlarının internette görünen IPv4 adresi aşağıda ölçülür."
             : "VPN servisi hazır olunca durum otomatik güncellenir."
     }
 
@@ -1250,7 +1323,7 @@ private struct ContentView: View {
         HealthRow(state: isDirect ? .unknown : (vpnRunning ? .good : (model.status == nil ? .unknown : .warn)),
                   title: "VPN servisi",
                   detail: isDirect ? "Normal internet modunda kapalı"
-                      : (vpnRunning ? "Shadowsocks çalışıyor" : (model.status == nil ? "Bilinmiyor" : "Başlatılıyor")))
+                      : (vpnRunning ? "VPN çalışıyor" : (model.status == nil ? "Bilinmiyor" : "Başlatılıyor")))
         Divider()
         HealthRow(state: model.exitIP != nil ? .good : (model.exitError != nil ? .warn : .unknown),
                   title: "Çıkış IP doğrulaması",
@@ -1265,6 +1338,11 @@ private struct ContentView: View {
         let nodes = model.status?.nodes ?? []
         guard !nodes.isEmpty else { return (.unknown, "Sunucu listesi yok") }
         let alive = nodes.filter { $0.alive == true }
+        if model.status?.singBackend == true {
+            guard !alive.isEmpty else { return (.bad, "Doğrulanmış VPN sunucusu yok") }
+            return (alive.count == nodes.count ? .good : .warn,
+                    "\(alive.count)/\(nodes.count) sunucu kurulumda doğrulandı")
+        }
         guard !alive.isEmpty else { return (.bad, "Hiçbir sunucuya TCP ile ulaşılamıyor") }
         let fastest = alive.compactMap(\.delay).min().map { " · en düşük \(Int($0)) ms" } ?? ""
         return (alive.count == nodes.count ? .good : .warn, "\(alive.count)/\(nodes.count) sunucu erişilebilir\(fastest)")
@@ -1339,6 +1417,7 @@ private struct ContentView: View {
                 }
             }
             serverChangeCard
+            backupSubscriptionCard
             serversCard
             subscriptionCard
             diagnosticsCard
@@ -1349,14 +1428,9 @@ private struct ContentView: View {
         !model.subscription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Adımlar, önceki aşama tamamlandıktan sonra sırayla görünür.
     private var serverChangeCard: some View {
-        Card("Yeni sunucular ekle", subtitle: "Tüm sunucuları ekle; en uygun çalışanı sistem seçsin.",
-             symbol: "arrow.triangle.2.circlepath",
-             accessory: {
-                 Badge(text: "\(model.candidateExitIP != nil ? 3 : (model.previewNodes.isEmpty ? 1 : 2))/3",
-                       color: Theme.accent)
-             }) {
+        Card("Ana aboneliği kur", subtitle: "Bu işlem mevcut sunucu listesini yeniler ve VPN'i açar.",
+             symbol: "arrow.triangle.2.circlepath") {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 12) {
                     StepHeader(number: 1, title: "Bağlantıyı ekle",
@@ -1374,7 +1448,7 @@ private struct ContentView: View {
                                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
                             } else {
-                                SecureField("JSON, ss:// veya HTTPS bağlantısı", text: $model.subscription)
+                                SecureField("Hysteria2 veya HTTPS abonelik bağlantısı", text: $model.subscription)
                                     .textFieldStyle(.roundedBorder)
                             }
                         }
@@ -1384,6 +1458,7 @@ private struct ContentView: View {
                             model.selectedNodeTag = ""
                             model.candidateExitIP = nil
                             model.candidateError = nil
+                            model.profileError = nil
                         }
                         Button { model.pasteProfile() } label: {
                             Label("Yapıştır", systemImage: "doc.on.clipboard")
@@ -1417,6 +1492,7 @@ private struct ContentView: View {
                             model.selectedNodeTag = ""
                             model.candidateExitIP = nil
                             model.candidateError = nil
+                            model.profileError = nil
                         }
                         Button { model.pasteProfile(additional: true) } label: {
                             Label("Yapıştır", systemImage: "doc.on.clipboard")
@@ -1435,14 +1511,32 @@ private struct ContentView: View {
                             Label("Sunucuları getir", systemImage: "arrow.down.to.line")
                         }
                         .disabled(model.busy || !hasProfile)
+                        Button { model.apply() } label: {
+                            Label("Router'a kur", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(AppActionButtonStyle(prominent: true))
+                        .disabled(model.busy || !hasProfile || model.reachable != true)
+                        Button {
+                            if isDirect || !vpnRunning { model.changeMode("vpn") } else { model.test() }
+                        } label: {
+                            Label(isDirect || !vpnRunning ? "VPN'i çalıştır" : "VPN'i test et", systemImage: "play.fill")
+                        }
+                        .disabled(model.busy || model.exitChecking || model.reachable != true)
                         Spacer()
+                    }
+                    Text("Ana kurulum başarılıysa mevcut listeyi yeniler. Yedek eklemek için aşağıdaki alanı kullan. VPN'i çalıştır, router'da kayıtlı profili kullanır.")
+                        .font(AppFont.regular(11)).foregroundStyle(.secondary)
+                    if let error = model.profileError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(AppFont.medium(12)).foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     DisclosureGroup(isExpanded: $showServerHelp) {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Happ'te çalışan sunucuyu seçip “Copy Server JSON” ile kopyala.")
-                            Text("ss:// ve Shadowsocks içeren HTTPS bağlantıları desteklenir. happ:// bağlantısını önce Happ'te aç. Hysteria ve VLESS bu router'da desteklenmez.")
+                            Text("Hysteria2 içeren HTTPS abonelik bağlantısını veya hy2:// profilini yapıştır.")
+                            Text("Happ'teki hysteria2:// bağlantısını da ayrı satırda kullanabilirsin. Kurulum VPN çıkışını router üzerinden doğrular.")
                                 .foregroundStyle(.secondary)
-                            Text("Birden fazla ss:// adresi için göz simgesini açıp her adresi ayrı satıra yapıştır.")
+                            Text("Birden fazla hysteria2:// adresi için göz simgesini açıp her adresi ayrı satıra yapıştır.")
                                 .foregroundStyle(.secondary)
                             Text("İki HTTPS aboneliği için adresleri 1. ve 2. alanlara ayrı ayrı yapıştır.")
                                 .foregroundStyle(.secondary)
@@ -1489,7 +1583,7 @@ private struct ContentView: View {
                             Label(error, systemImage: "xmark.circle.fill")
                                 .font(AppFont.regular(12)).foregroundStyle(.red)
                         } else {
-                            Text("Test, kurulu VPN bağlantısını değiştirmez.")
+                            Text("Test sırasında VPN kısa süre yeniden bağlanır; kayıtlı profil korunur.")
                                 .font(AppFont.regular(12)).foregroundStyle(.secondary)
                         }
                         Button { model.probeProfile() } label: {
@@ -1500,21 +1594,31 @@ private struct ContentView: View {
                         .disabled(model.busy)
                     }
                 }
-                if model.candidateExitIP != nil {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 10) {
-                        StepHeader(number: 3, title: "Tüm sunucuları kur", done: false, active: true)
-                        Text("Tüm profiller kaydedilir. En uygun çalışan sunucu etkinleşir; otomatik seçim açık kalır.")
-                            .font(AppFont.regular(12)).foregroundStyle(.secondary)
-                        Button { model.apply() } label: {
-                            Label("Tüm sunucuları kur", systemImage: "arrow.down.to.line")
-                        }
-                        .buttonStyle(AppActionButtonStyle(prominent: true))
-                        .disabled(model.busy)
-                        .help("Kurulum sırasında sunucu yeniden doğrulanır; başarısızsa mevcut bağlantı korunur.")
-                    }
-                }
             }
+        }
+    }
+
+    private var backupSubscriptionCard: some View {
+        Card("Yedek abonelik ekle",
+             subtitle: "Çalışan sunucuları mevcut listenin sonuna ekler; etkin bağlantıyı korur.",
+             symbol: "plus.square.on.square") {
+            HStack {
+                SecureField("HTTPS abonelik adresi", text: $model.backupSubscription)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(model.busy)
+                Button { model.backupSubscription = NSPasteboard.general.string(forType: .string) ?? "" } label: {
+                    Label("Yapıştır", systemImage: "doc.on.clipboard")
+                }
+                .disabled(model.busy)
+                Button { model.appendBackup() } label: {
+                    Label("Yedekleri ekle", systemImage: "plus")
+                }
+                .buttonStyle(AppActionButtonStyle(prominent: true))
+                .disabled(model.busy || model.reachable != true ||
+                          model.backupSubscription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Text("Yeni abonelikte VPN çıkışı çalışan profiller doğrulanır. Başarısız profiller otomatik geçişe eklenmez.")
+                .font(AppFont.regular(11)).foregroundStyle(.secondary)
         }
     }
 
@@ -1523,7 +1627,7 @@ private struct ContentView: View {
         return Card("Sunucular",
                     subtitle: isDirect ? "Normal internet etkin" : nil,
                     symbol: "server.rack",
-                    accessory: { Badge(text: "30 dk'da ölçüm", color: .secondary) }) {
+                    accessory: { Badge(text: "VPN yedekleri", color: .secondary) }) {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .foregroundStyle(Theme.accent)
@@ -1531,7 +1635,9 @@ private struct ContentView: View {
                     .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Otomatik seçim").font(AppFont.semiBold(13))
-                    Text("Erişilebilir en düşük ms")
+                    Text(model.status?.singBackend == true
+                         ? "Bağlantı kesilirse yedek sunucuya geçer"
+                         : "Erişilebilir en düşük ms")
                         .font(AppFont.regular(11)).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -1550,7 +1656,7 @@ private struct ContentView: View {
                 VStack(spacing: 6) {
                     Image(systemName: "tray").font(.title2).foregroundStyle(.secondary)
                     Text("Henüz sunucu listesi yok").font(AppFont.semiBold(13))
-                    Text("Çoklu Shadowsocks profili ekle.")
+                    Text("VPN aboneliği ekle.")
                         .font(AppFont.regular(12)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 14)
@@ -1563,7 +1669,7 @@ private struct ContentView: View {
                 }
             }
             if nodes.count == 1 {
-                Text("Diğer Shadowsocks sunucularını abonelikle ekle. Hysteria bu router'da çalışmaz.")
+                Text("Yedek sunucu için başka bir abonelik ekle.")
                     .font(AppFont.regular(11)).foregroundStyle(.secondary)
             }
             if let error = model.serverActionError {
@@ -1572,7 +1678,7 @@ private struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             DisclosureGroup {
-                Text("ms, sunucuya TCP bağlantı süresidir; VPN hızını göstermez. Otomatik seçim yalnızca VPN çıkışı doğrulanan sunuculara geçer. “Ulaşılamıyor”, ölçüm olmadığı veya TCP bağlantısı kurulamadığı anlamına gelir.")
+                Text("ms, router üzerinden yapılan son VPN çıkış testinin süresidir; canlı hız ölçümü değildir. Yedeklerin son başarılı testi kurulum sırasında yapılır. Etkin sunucu düzenli ölçülür. Hepsi kesilirse VPN koruması doğrudan internete geçişi engeller.")
                     .font(AppFont.regular(12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 6)
@@ -1589,16 +1695,24 @@ private struct ContentView: View {
         let isActive = model.status?.activeOutbound == node.tag
         let configured = node.configured == true || (node.configured == nil && isActive)
         return HStack(spacing: 12) {
-            Circle().fill(alive ? latencyColor(delay) : Color.secondary.opacity(0.4))
+            Circle().fill(alive ? (node.delay == nil ? Theme.accent : latencyColor(delay))
+                                : Color.secondary.opacity(0.4))
                 .frame(width: 9, height: 9)
             Text(node.name).font(AppFont.medium(13)).lineLimit(1)
             if isActive { Badge(text: "Aktif", color: Theme.accent) }
-            if isBest { Badge(text: "En düşük ms", color: Theme.accent) }
+            if isBest && model.status?.singBackend != true { Badge(text: "En düşük ms", color: Theme.accent) }
             Spacer()
             if alive {
-                Text("\(Int(delay)) ms")
-                    .font(AppFont.semiBold(12)).monospacedDigit()
-                    .frame(width: 75, alignment: .trailing)
+                if node.delay != nil {
+                    Text("\(Int(delay)) ms")
+                        .font(AppFont.semiBold(12)).monospacedDigit()
+                        .frame(width: 75, alignment: .trailing)
+                        .help("Son başarılı VPN çıkış testinin süresi")
+                } else {
+                    Text("Ölçülmedi")
+                        .font(AppFont.medium(11)).foregroundStyle(.secondary)
+                        .frame(width: 75, alignment: .trailing)
+                }
             } else {
                 Text("n/a").font(AppFont.regular(12)).foregroundStyle(.secondary)
                     .frame(width: 75, alignment: .trailing)
@@ -1623,7 +1737,7 @@ private struct ContentView: View {
 
     private var subscriptionCard: some View {
         Card("Abonelik",
-             subtitle: "Süre dolunca normal internete geçer.",
+             subtitle: "Bitiş tarihi biliniyorsa kaydet; süre dolunca normal internete geçer.",
              symbol: "calendar",
              accessory: {
                  if let days = daysRemaining {
@@ -1677,6 +1791,98 @@ private struct ContentView: View {
                 Label("Günlükler", systemImage: "doc.text.magnifyingglass")
                     .font(AppFont.semiBold(14))
             }
+        }
+    }
+
+    // MARK: Tanı
+
+    private var diagnosticsPage: some View {
+        let reachable = model.reachable == true
+        return VStack(alignment: .leading, spacing: 18) {
+            Card("Bağlantı denetimi", subtitle: "Router'ı başka bir yerde açtıktan sonra bu adımları kontrol et.",
+                 symbol: "stethoscope") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HealthRow(state: reachable ? .good : (model.reachable == false ? .bad : .unknown),
+                              title: "Router erişimi",
+                              detail: reachable ? "192.168.1.1 erişilebilir" : "Asus2.0 Wi-Fi veya LAN bağlantısını kontrol et")
+                    Divider()
+                    HealthRow(state: !reachable ? .unknown : (model.status?.wanUp == true ? .good : .bad),
+                              title: "WAN adresi",
+                              detail: reachable ? (model.status?.wanIPv4 ?? "Ofis ağından IP alınmadı") : "Router'a bağlanınca ölçülecek")
+                    Divider()
+                    HealthRow(state: !reachable ? .unknown : (vpnRunning ? .good : .warn),
+                              title: "VPN servisi",
+                              detail: reachable ? (vpnRunning ? "Dinleyiciler hazır" : "Başlatılıyor veya hata var") : "Bilinmiyor")
+                    Divider()
+                    HealthRow(state: model.exitIP != nil && reachable ? .good :
+                                  (model.exitError != nil && reachable ? .warn : .unknown),
+                              title: "VPN çıkışı",
+                              detail: reachable ? (model.exitIP ?? model.exitError ?? "Test bekleniyor") : "Bilinmiyor")
+                }
+            }
+            Card("Paylaşılabilir tanı raporu",
+                 subtitle: "WAN, VPN ve yeniden başlatmadan sonra kalan olaylar. Abonelik parolaları rapora eklenmez.",
+                 symbol: "doc.text.magnifyingglass") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Button { model.loadLogs() } label: {
+                            Label("Tanıyı yenile", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(model.logBusy)
+                        Button { copyDiagnostics() } label: {
+                            Label("Raporu kopyala", systemImage: "doc.on.doc")
+                        }
+                        .disabled(model.logs.isEmpty || model.logBusy)
+                        Button { saveDiagnostics() } label: {
+                            Label("Raporu kaydet", systemImage: "square.and.arrow.down")
+                        }
+                        .disabled(model.logs.isEmpty || model.logBusy)
+                        if model.logBusy { ProgressView().controlSize(.small) }
+                        Spacer()
+                    }
+                    ScrollViewReader { reader in
+                        ScrollView([.horizontal, .vertical]) {
+                            Text(model.logs.isEmpty ? "Tanı raporu hazırlanıyor…" : model.logs)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .id("report-top")
+                        }
+                        .onChange(of: model.logs) { _, _ in
+                            reader.scrollTo("report-top", anchor: .topLeading)
+                        }
+                    }
+                    .frame(height: 360)
+                    .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            Card("Başka ofiste bağlantı", symbol: "cable.connector") {
+                Text("Ofis internet kablosunu router'ın WAN portuna tak. Mac'i Asus2.0 Wi-Fi ağına veya router'ın LAN portuna bağla. WAN DHCP ile IP alırsa VPN otomatik başlar; sorun olursa üstteki raporu kaydedip paylaş.")
+                    .font(AppFont.regular(13))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { model.loadLogs() }
+    }
+
+    private func copyDiagnostics() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(model.logs, forType: .string)
+        model.notify("Tanı raporu panoya kopyalandı", .success)
+    }
+
+    private func saveDiagnostics() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "HappRouter-tani.txt"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try model.logs.write(to: url, atomically: true, encoding: .utf8)
+            model.notify("Tanı raporu kaydedildi", .success)
+        } catch {
+            model.notify("Rapor kaydedilemedi: \(error.localizedDescription)", .error)
         }
     }
 
@@ -2006,12 +2212,21 @@ private struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                     .textSelection(.enabled)
+                if let link = device.wifiLinkMbps {
+                    Text("Wi-Fi bağlantısı · \(Int(link.rounded())) Mbit/sn" +
+                         (device.wifiSignalDbm.map { " · \($0) dBm" } ?? ""))
+                        .font(AppFont.regular(10))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
             }
             Spacer(minLength: 12)
             if isWifi, let live, live > 50 * 1024 {
-                Badge(text: "↓ " + rate(live), color: Theme.accent)
+                Badge(text: "Anlık ↓ " + rate(live), color: Theme.accent)
             } else if isWifi {
-                Text("↓ " + rate(live)).font(AppFont.regular(11)).foregroundStyle(.secondary)
+                Text("Anlık ↓ " + rate(live))
+                    .font(AppFont.regular(11))
+                    .foregroundStyle(.secondary)
             }
             VStack(alignment: .trailing, spacing: 5) {
                 Text(device.downloadToday.map { bytes($0) } ?? "Veri yok")

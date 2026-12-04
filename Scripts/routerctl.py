@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Local SSH controller for the Xiaomi 4C Shadowsocks VPN gateway.
+"""Local SSH controller for the Xiaomi 4C VPN gateway.
 
-Never prints subscription URLs or proxy credentials. A new server is tested on
-a separate listener before it replaces the saved working configuration.
+Subscription URLs and proxy credentials are never printed. Working router
+profiles are restored when a candidate fails its exit check.
 """
 import argparse
 import base64
+from collections import Counter
 import ipaddress
 import io
 import json
@@ -19,7 +20,6 @@ import sys
 import tarfile
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 HOME = Path.home() / '.happ-router'
@@ -34,6 +34,9 @@ SUPPORTED_CIPHERS = frozenset({
     'xchacha20-ietf-poly1305', 'aes-128-cfb', 'aes-192-cfb', 'aes-256-cfb',
     'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr', 'chacha20-ietf', 'salsa20',
 })
+SING_2022_CIPHERS = {'2022-blake3-aes-128-gcm': 16,
+                     '2022-blake3-aes-256-gcm': 32,
+                     '2022-blake3-chacha20-poly1305': 32}
 CRON_ENTRIES = (
     '*/5 * * * * /etc/happvpn/expiry-check.sh',
     '* * * * * /etc/happvpn/usage-sample.lua',
@@ -76,6 +79,44 @@ def emit(value):
 def script_directory():
     bundled = Path(__file__).parent / 'RouterScripts'
     return bundled if bundled.is_dir() else Path(__file__).parent
+
+
+def sing_backend():
+    return ssh('test -x /usr/bin/sing-box && test -d /etc/happvpn/hy2-profiles '
+               '&& echo yes || true', timeout=15).strip() == b'yes'
+
+
+def install_sing_helpers():
+    board = json.loads(ssh('ubus call system board').decode('utf-8'))
+    if board.get('board_name') != 'xiaomi,mi-router-4c':
+        raise RuntimeError('Bu kurulum yalnızca Xiaomi Mi Router 4C için hazırlanmıştır.')
+    source = script_directory()
+    scripts = ('router-event.sh', 'mode.sh', 'dns-relay.lua', 'node-helper.lua',
+               'happ-sing-failover.sh', 'happ-sing-delayed-start.sh',
+               'expiry-check.sh', 'usage-sample.lua', 'diagnostic-backup.sh')
+    for name in scripts:
+        content = (source / name).read_bytes()
+        ssh(f'umask 077; cat > /etc/happvpn/{name} && chmod 700 /etc/happvpn/{name}',
+            stdin=content, timeout=20)
+    ssh('umask 077; cat > /etc/init.d/happ-sing && chmod 755 /etc/init.d/happ-sing',
+        stdin=(source / 'happ-sing.init').read_bytes(), timeout=20)
+    rc = ('#!/bin/sh\n/etc/happvpn/happ-sing-delayed-start.sh '
+          '>/dev/null 2>&1 &\nexit 0\n')
+    ssh('umask 077; cat > /etc/rc.local && chmod 700 /etc/rc.local',
+        stdin=rc.encode('ascii'), timeout=20)
+    existing = ssh('crontab -l 2>/dev/null || true', timeout=20).decode().splitlines()
+    retained = [line for line in existing if not any(item in line for item in (
+        '/etc/happvpn/happ-sing-failover.sh', '/etc/happvpn/expiry-check.sh',
+        '/etc/happvpn/sing-box-failover.sh', '/etc/happvpn/switch-node.sh',
+        '/etc/happvpn/usage-sample.lua', '/etc/happvpn/diagnostic-backup.sh'))]
+    cron = '\n'.join(retained + [
+        '*/2 * * * * /etc/happvpn/happ-sing-failover.sh',
+        '*/5 * * * * /etc/happvpn/expiry-check.sh',
+        '* * * * * /etc/happvpn/usage-sample.lua',
+        '5 0 * * * /etc/happvpn/diagnostic-backup.sh']) + '\n'
+    ssh('umask 077; cat > /etc/crontabs/root && /etc/init.d/cron restart',
+        stdin=cron.encode('utf-8'), timeout=20)
+    emit({'ok': True, 'note': 'Hysteria2 yardımcıları güncellendi; VPN profili korundu.'})
 
 
 def install_helpers():
@@ -138,15 +179,93 @@ def install_helpers():
 
 
 def diagnostics():
-    command = ("printf '== Sistem ==\\n'; ubus call system board | grep -E 'model|version' | head -n 3; "
-               "printf '\\n== Mod / Shadowsocks ==\\n'; cat /etc/happvpn/mode 2>/dev/null || true; "
-               "printf '\\n'; netstat -lnt 2>/dev/null | grep -E ':1080 |:12345 ' || true; "
-               "printf '\\n== Son VPN olayları ==\\n'; "
-               "logread 2>/dev/null | grep -E 'ss-local|ss-redir|happ-ss|happvpn:' | tail -n 35")
-    output = ssh(command, timeout=25).decode('utf-8', 'replace')[-12000:]
-    output = re.sub(r'https?://[^\s]+', '[adres gizlendi]', output)
-    output = re.sub(r'\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b', '[kimlik gizlendi]', output)
-    emit({'ok': True, 'logs': output})
+    header = 'HappRouter tanı raporu · ' + time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())
+    command = r'''printf '__BOARD__\n'; ubus call system board 2>/dev/null
+printf '\n__WAN__\n'; ifstatus wan 2>/dev/null
+printf '\n__ROUTES__\n'; ip -4 route show default 2>/dev/null
+printf '\n__LAN__\n'; ip -4 addr show dev br-lan 2>/dev/null
+printf '\n__VPN__\n'; cat /etc/happvpn/mode 2>/dev/null; printf '\n'
+cat /etc/happvpn/active-outbound 2>/dev/null; printf '\n'
+cat /etc/happvpn/selection-mode 2>/dev/null; printf '\n'
+netstat -lnt 2>/dev/null | grep -E ':1080 |:12345 |:5354 ' || true
+printf '\n__SYSTEM__\n'; cat /proc/uptime; grep -E 'MemTotal:|MemAvailable:' /proc/meminfo; df -k /overlay
+printf '\n__EVENTS__\n'; tail -n 100 /etc/happvpn/events.log 2>/dev/null
+printf '\n__RECENT__\n'; logread 2>/dev/null | grep -E 'happvpn|happ-sing|sing-box|dns-relay|netifd' | grep -v 'cron.err crond' | tail -n 30'''
+    try:
+        raw = ssh(command, timeout=35).decode('utf-8', 'replace')
+    except Exception as exc:
+        try:
+            route = subprocess.run(['/sbin/route', '-n', 'get', HOST],
+                                   capture_output=True, text=True, timeout=5)
+            route_output = route.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            route_output = ''
+        route_info = '\n'.join(line.strip() for line in route_output.splitlines()
+                               if line.strip().startswith(('gateway:', 'interface:')))
+        output = (f'{header}\n\nROUTER ERİŞİLEMİYOR\n'
+                  f'SSH: {exc}\n'
+                  f'Mac yönlendirmesi:\n{route_info or "Bilinmiyor"}\n\n'
+                  'Mac bilgisayarını HappVPN Wi-Fi ağına veya router LAN portuna bağlayın. '
+                  'Router açıldıktan sonra 192.168.1.1 adresini tekrar deneyin. '
+                  'Router erişilemiyorsa içindeki olay kaydı okunamaz; bu rapor bağlantı hatasını saklar.')
+        emit({'ok': True, 'logs': _redact_report(output), 'routerReachable': False})
+        return
+    sections = {}
+    parts = re.split(r'__(BOARD|WAN|ROUTES|LAN|VPN|SYSTEM|EVENTS|RECENT)__\n', raw)
+    for index in range(1, len(parts) - 1, 2):
+        sections[parts[index]] = parts[index + 1].strip()
+    try:
+        wan = json.loads(sections.get('WAN', '') or '{}')
+    except json.JSONDecodeError:
+        wan = {}
+    wan_up = wan.get('up') is True
+    wan_ip = next((entry.get('address') for entry in wan.get('ipv4-address', [])
+                   if entry.get('address')), None)
+    vpn_lines = sections.get('VPN', '').splitlines()
+    mode = vpn_lines[0] if vpn_lines else 'bilinmiyor'
+    node = vpn_lines[1] if len(vpn_lines) > 1 else 'bilinmiyor'
+    listeners = sections.get('VPN', '')
+    vpn_ready = ':1080 ' in listeners and ':12345 ' in listeners
+    issues = []
+    if not wan_up or not wan_ip:
+        issues.append('WAN IP yok: ofis internet kablosunu WAN portuna ve DHCP hizmetini kontrol edin.')
+    try:
+        if wan_ip and ipaddress.ip_address(wan_ip) in ipaddress.ip_network('192.168.1.0/24'):
+            issues.append('WAN ve router LAN aynı 192.168.1.0/24 ağında: adres çakışması var.')
+    except ValueError:
+        pass
+    if mode == 'vpn' and not vpn_ready:
+        issues.append('VPN dinleyicileri kapalı: açılış sürebilir veya Sing-box başlatılamadı.')
+    exit_result = 'Test edilmedi'
+    if wan_up and vpn_ready and mode == 'vpn':
+        try:
+            exit_result = _sing_exit_probe()
+        except Exception as exc:
+            exit_result = 'HATA: ' + str(exc)
+            issues.append('VPN çıkış testi başarısız; ayrıntı aşağıdaki olaylarda.')
+    if not issues:
+        issues.append('Belirgin hata yok. VPN çıkışı ve telefon erişimini kontrol edin.')
+    output = (f'{header}\n\nDURUM\n'
+              f'Router: erişilebilir\nWAN: {"hazır" if wan_up else "kapalı"} · '
+              f'IP {wan_ip or "yok"} · protokol {wan.get("proto", "bilinmiyor")}\n'
+              f'VPN modu: {mode} · sunucu: {node} · dinleyiciler: '
+              f'{"hazır" if vpn_ready else "kapalı"}\n'
+              f'VPN çıkışı: {exit_result}\n\n'
+              'BULGULAR\n' + '\n'.join('- ' + issue for issue in issues) + '\n\n'
+              'VARSAYILAN ROTA\n' + (sections.get('ROUTES') or 'Yok') + '\n\n'
+              'LAN\n' + (sections.get('LAN') or 'Yok') + '\n\n'
+              'SİSTEM\n' + (sections.get('SYSTEM') or 'Yok') + '\n\n'
+              'KALICI OLAYLAR\n' + (sections.get('EVENTS') or 'Henüz olay yok') + '\n\n'
+              'SON SİSTEM OLAYLARI\n' + (sections.get('RECENT') or 'Yok'))
+    emit({'ok': True, 'logs': _redact_report(output)[:32000], 'routerReachable': True,
+          'wanUp': wan_up, 'vpnReady': vpn_ready})
+
+
+def _redact_report(value):
+    value = re.sub(r'(?i)(?:https?|hysteria2|hy2|ss)://[^\s]+', '[adres gizlendi]', value)
+    value = re.sub(r'(?i)\b(password|passwd|token|secret)\s*[:=]\s*[^\s,;]+',
+                   r'\1=[gizlendi]', value)
+    return re.sub(r'\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b', '[kimlik gizlendi]', value)
 
 
 def list_backups():
@@ -187,12 +306,18 @@ def fetch_subscription(url):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != 'https' or not parsed.hostname:
         raise ValueError('Abonelik adresi https:// ile başlamalı.')
-    request = urllib.request.Request(url, headers={'User-Agent': 'HappRouter/1.0'})
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            raw = response.read(512 * 1024 + 1)
-    except Exception as exc:
+        response = subprocess.run(
+            ['/usr/bin/curl', '--fail', '--silent', '--show-error', '--location',
+             '--proto', '=https', '--proto-redir', '=https', '--max-time', '20',
+             '--retry', '2', '--retry-all-errors', '--retry-delay', '1',
+             '--max-filesize', str(512 * 1024 + 1), '--user-agent', 'HappRouter/1.0',
+             '--', url], capture_output=True, timeout=70)
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError('Abonelik adresi okunamadı. İnternet bağlantısını kontrol edin.') from exc
+    if response.returncode:
+        raise RuntimeError('Abonelik adresi okunamadı. İnternet bağlantısını kontrol edin.')
+    raw = response.stdout
     if len(raw) > 512 * 1024:
         raise ValueError('Abonelik yanıtı çok büyük.')
     text = raw.decode('utf-8', 'replace').strip()
@@ -216,23 +341,34 @@ def _base64_text(value):
         raise ValueError('Shadowsocks bağlantı biçimi geçersiz.') from exc
 
 
-def _validated_server(address, port, method, password):
+def _validated_server(address, port, method, password, allow_2022=False):
     if not isinstance(address, str) or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', address):
         raise ValueError('Sunucu adresi geçersiz.')
     if address in ('0.0.0.0', '127.0.0.1', '::1'):
         raise ValueError('Yerel adres VPN sunucusu olamaz.')
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('Sunucu portu geçersiz.')
-    if method not in SUPPORTED_CIPHERS:
+    if method not in SUPPORTED_CIPHERS and not (allow_2022 and method in SING_2022_CIPHERS):
         raise ValueError('Bu Shadowsocks şifreleme yöntemi router tarafından desteklenmiyor.')
     if not isinstance(password, str) or not 1 <= len(password) <= 512:
         raise ValueError('Sunucu parolası geçersiz.')
+    if method in SING_2022_CIPHERS:
+        keys = password.split(':')
+        if len(keys) not in (1, 2):
+            raise ValueError('Shadowsocks 2022 anahtar biçimi geçersiz.')
+        for key in keys:
+            try:
+                decoded = base64.b64decode(key, validate=True)
+            except (ValueError, base64.binascii.Error) as exc:
+                raise ValueError('Shadowsocks 2022 anahtar biçimi geçersiz.') from exc
+            if len(decoded) != SING_2022_CIPHERS[method]:
+                raise ValueError('Shadowsocks 2022 anahtar uzunluğu geçersiz.')
     return {'server': address, 'server_port': port, 'password': password,
             'method': method, 'local_address': '127.0.0.1', 'local_port': 1080,
             'timeout': 30}
 
 
-def _parse_ss_uri(value):
+def _parse_ss_uri(value, allow_2022=False):
     if not value.startswith('ss://'):
         raise ValueError('Shadowsocks bağlantısı ss:// ile başlamalı.')
     body, _, fragment = value[5:].partition('#')
@@ -255,7 +391,7 @@ def _parse_ss_uri(value):
         port = host.port
     except ValueError as exc:
         raise ValueError('Shadowsocks portu geçersiz.') from exc
-    config = _validated_server(host.hostname, port, method, password)
+    config = _validated_server(host.hostname, port, method, password, allow_2022=allow_2022)
     name = urllib.parse.unquote(fragment) or host.hostname
     return name, config
 
@@ -295,6 +431,7 @@ def parse_profiles(source):
         raise ValueError('Şifreli Happ bağlantısını router açamıyor. Happ içinden "Copy Server JSON" ile sunucuyu kopyalayın.')
     lines = [line.strip() for line in source.splitlines() if line.strip()]
     urls = [line for line in lines if line.startswith('https://')]
+    fetched_texts = []
     if urls:
         if len(lines) != len(urls) or len(urls) > 2:
             raise ValueError('En fazla iki HTTPS abonelik adresi girin; her adres ayrı satırda olmalı.')
@@ -302,12 +439,26 @@ def parse_profiles(source):
         for url in urls:
             provider = urllib.parse.urlsplit(url).hostname or 'Abonelik'
             fetched = fetch_subscription(url)
+            fetched_texts.append(fetched)
             for name, config in _profile_entries(fetched):
                 label = f'{provider} · {name}' if len(urls) > 1 else name
                 entries.append((label, config))
     else:
         entries = _profile_entries(source)
     if not entries:
+        protocols = Counter()
+        for text in fetched_texts or [source]:
+            for line in text.splitlines():
+                scheme = line.strip().split('://', 1)[0].lower()
+                if scheme in ('hysteria2', 'hy2'):
+                    protocols['Hysteria2'] += 1
+                elif scheme in ('vless', 'vmess', 'trojan'):
+                    protocols[scheme.upper() if scheme != 'trojan' else 'Trojan'] += 1
+        if protocols:
+            summary = ', '.join(f'{count} {name}' for name, count in protocols.items())
+            raise ValueError(f'Bu abonelikte {summary} profili var; Shadowsocks (ss://) yok. '
+                             'Bu router sürümü yalnız Shadowsocks kullanır. Sağlayıcıdan '
+                             'Shadowsocks aboneliği veya ss:// bağlantısı alın.')
         raise ValueError('Desteklenen Shadowsocks sunucusu bulunamadı. Happ içinden "Copy Server JSON" kullanın.')
     if len(entries) > 200:
         raise ValueError('Profil listesi çok büyük.')
@@ -320,8 +471,87 @@ def parse_profiles(source):
     return profiles
 
 
+def parse_hy2_profiles(source):
+    source = source.strip()
+    if len(source) > 512 * 1024:
+        raise ValueError('Profil çok büyük.')
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    urls = [line for line in lines if line.startswith('https://')]
+    if urls and (len(lines) != len(urls) or len(urls) > 2):
+        raise ValueError('En fazla iki HTTPS abonelik adresi girin; her adres ayrı satırda olmalı.')
+    if not urls and any(not line.startswith(('hysteria2://', 'hy2://')) for line in lines):
+        raise ValueError('Hysteria2 bağlantısı veya HTTPS aboneliği girin.')
+    sources = [(urllib.parse.urlsplit(url).hostname or 'Abonelik', fetch_subscription(url))
+               for url in urls] if urls else [('manual', source)]
+    profiles = []
+    provider_counts = Counter()
+    for provider, content in sources:
+        slug = re.sub(r'[^a-z0-9]+', '-', provider.split('.')[0].lower()).strip('-')[:16]
+        if not slug:
+            slug = 'provider'
+        for line in content.splitlines():
+            line = line.strip()
+            if not line.startswith(('hysteria2://', 'hy2://')):
+                continue
+            parsed = urllib.parse.urlsplit(line)
+            try:
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError('Hysteria2 portu geçersiz.') from exc
+            host = parsed.hostname
+            if not host or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', host) or not port:
+                raise ValueError('Hysteria2 sunucu adresi geçersiz.')
+            password = urllib.parse.unquote(parsed.username or '')
+            if not 1 <= len(password) <= 512:
+                raise ValueError('Hysteria2 parolası geçersiz.')
+            query = urllib.parse.parse_qs(parsed.query)
+            sni = query.get('sni', [host])[0]
+            if not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', sni):
+                raise ValueError('Hysteria2 TLS sunucu adı geçersiz.')
+            tag = f'hy2-{slug}-{provider_counts[slug]}'
+            provider_counts[slug] += 1
+            outbound = {'type': 'hysteria2', 'tag': tag, 'server': host,
+                        'server_port': port, 'password': password,
+                        'tls': {'enabled': True, 'server_name': sni}}
+            obfs = query.get('obfs', [''])[0]
+            if obfs:
+                if obfs != 'salamander':
+                    raise ValueError('Bu Hysteria2 karıştırma yöntemi desteklenmiyor.')
+                obfs_password = query.get('obfs-password', [''])[0]
+                if not obfs_password and 'fm' in query:
+                    try:
+                        fm = json.loads(query['fm'][0])
+                        obfs_password = fm['udp'][0]['settings']['password']
+                    except (ValueError, KeyError, IndexError, TypeError) as exc:
+                        raise ValueError('Hysteria2 karıştırma ayarı geçersiz.') from exc
+                if not obfs_password:
+                    raise ValueError('Hysteria2 karıştırma parolası eksik.')
+                outbound['obfs'] = {'type': 'salamander', 'password': obfs_password}
+            config = {
+                'log': {'level': 'warn'},
+                'inbounds': [
+                    {'type': 'socks', 'tag': 'socks-in', 'listen': '127.0.0.1',
+                     'listen_port': 1080},
+                    {'type': 'redirect', 'tag': 'redirect-in', 'listen': '0.0.0.0',
+                     'listen_port': 12345},
+                ],
+                'outbounds': [outbound], 'route': {'final': tag},
+            }
+            name = urllib.parse.unquote(parsed.fragment) or host
+            if len(urls) > 1:
+                name = f'{provider} · {name}'
+            name = re.sub(r'[\x00-\x1f\x7f]+', ' ', name).strip()[:80]
+            profiles.append(({'tag': tag, 'name': name, 'address': host,
+                              'port': port, 'country': '', 'protocol': 'Hysteria2'}, config))
+    if not profiles:
+        raise ValueError('Bu abonelikte Hysteria2 sunucusu bulunamadı.')
+    if len(profiles) > 50:
+        raise ValueError('Profil listesi çok büyük.')
+    return profiles
+
+
 def node_preview(source):
-    profiles = parse_profiles(source)
+    profiles = parse_hy2_profiles(source) if sing_backend() else parse_profiles(source)
     emit({'ok': True, 'count': len(profiles), 'nodes': [node for node, _ in profiles],
           'note': 'Sunucu profilleri okundu; bağlantı henüz test edilmedi.'})
 
@@ -467,7 +697,17 @@ def install_profile(source, expires_at, selected_tag=None):
             'mv /etc/happvpn/ss-client.json.new /etc/happvpn/ss-client.json', timeout=20)
         switched = True
         ssh('/etc/init.d/happ-ss restart', timeout=30)
-        exit_ip = active_test(emit_result=False)
+        # A just-restarted local listener can accept SOCKS before its first
+        # upstream TLS connection is stable. Keep the old profile until a
+        # fresh exit check succeeds, but allow brief startup resets to clear.
+        for attempt in range(3):
+            try:
+                exit_ip = active_test(emit_result=False)
+                break
+            except RuntimeError:
+                if attempt == 2:
+                    raise
+                time.sleep(2)
         ssh('/etc/happvpn/mode.sh vpn', timeout=45)
 
         # Keep one previous generation for recovery if the metadata commit fails.
@@ -522,6 +762,309 @@ def install_profile(source, expires_at, selected_tag=None):
           'note': 'Sunucular kaydedildi. En düşük gecikmeli çalışan sunucu otomatik seçilecek.'})
 
 
+def _sing_exit_probe():
+    result = ssh('/usr/bin/lua5.3 /etc/happvpn/node-helper.lua check 1080',
+                 timeout=20).decode('ascii', 'replace').strip()
+    return validated_exit_ip(result, version=4)
+
+
+def _sing_exit_probe_ms():
+    result = ssh('/usr/bin/lua5.3 /etc/happvpn/node-helper.lua check-ms 1080',
+                 timeout=25).decode('ascii', 'replace').strip().split('\t')
+    if len(result) != 2 or not result[1].isdigit():
+        raise RuntimeError('VPN gecikme ölçümü geçersiz.')
+    delay = int(result[1])
+    if not 0 <= delay <= 60000:
+        raise RuntimeError('VPN gecikme ölçümü geçersiz.')
+    return validated_exit_ip(result[0], version=4), delay
+
+
+def _wait_sing_ready():
+    # This MIPS router may need over a minute to page the large binary from flash.
+    ssh('i=0; while [ "$i" -lt 90 ]; do '
+        'if netstat -lnt 2>/dev/null | grep -q ":1080 " && '
+        'netstat -lnt 2>/dev/null | grep -q ":12345 "; then exit 0; fi; '
+        'sleep 2; i=$((i + 1)); done; exit 1', timeout=190)
+
+
+def _hy2_candidates(profiles, selected_tag, current_tag, priority_tags=()):
+    by_tag = {node['tag']: (node, config) for node, config in profiles}
+    if selected_tag and selected_tag not in by_tag:
+        raise ValueError('Seçilen sunucu bu profilde bulunamadı.')
+    preferred = ([selected_tag] if selected_tag else [])
+    if current_tag in by_tag and current_tag not in preferred:
+        preferred.append(current_tag)
+    preferred.extend(tag for tag in priority_tags if tag in by_tag and tag not in preferred)
+    preferred.extend(tag for tag in by_tag if tag not in preferred)
+    return [by_tag[tag] for tag in preferred]
+
+
+def _hy2_switch(profile_path, measure=False):
+    ssh(f'cp {profile_path} /etc/happvpn/sing-box.json.new && '
+        'chmod 600 /etc/happvpn/sing-box.json.new && '
+        'mv /etc/happvpn/sing-box.json.new /etc/happvpn/sing-box.json && '
+        '/etc/init.d/happ-sing restart', timeout=30)
+    _wait_sing_ready()
+    return _sing_exit_probe_ms() if measure else _sing_exit_probe()
+
+
+def probe_hy2_profile(source, selected_tag=None):
+    profiles = parse_hy2_profiles(source)
+    current_tag = ssh('cat /etc/happvpn/active-outbound 2>/dev/null || true').decode().strip()
+    priority = ssh('cat /etc/happvpn/hy2-priority 2>/dev/null || true').decode().splitlines()
+    candidates = _hy2_candidates(profiles, selected_tag, current_tag, priority)
+    previous = ssh('cat /etc/happvpn/sing-box.json')
+    last_error = None
+    try:
+        for node, config in candidates:
+            tag = node['tag']
+            ssh('umask 077; cat > /tmp/happ-hy2-candidate.json',
+                stdin=json.dumps(config, separators=(',', ':')).encode(), timeout=20)
+            try:
+                exit_ip = _hy2_switch('/tmp/happ-hy2-candidate.json')
+                emit({'ok': True, 'exitIP': exit_ip, 'tag': tag,
+                      'note': 'Hysteria2 sunucusu router üzerinden doğrulandı.'})
+                return
+            except Exception as exc:
+                last_error = exc
+                if selected_tag:
+                    break
+        raise RuntimeError('Yeni Hysteria2 sunucularına router üzerinden bağlanılamadı.') from last_error
+    finally:
+        ssh('umask 077; cat > /etc/happvpn/sing-box.json && '
+            '/etc/init.d/happ-sing restart; rm -f /tmp/happ-hy2-candidate.json',
+            stdin=previous, timeout=30)
+        _wait_sing_ready()
+
+
+def install_hy2_profile(source, expires_at, selected_tag=None):
+    profiles = parse_hy2_profiles(source)
+    previous_mode = ssh('cat /etc/happvpn/mode 2>/dev/null || echo vpn').decode().strip()
+    current_tag = ssh('cat /etc/happvpn/active-outbound 2>/dev/null || true').decode().strip()
+    priority = ssh('cat /etc/happvpn/hy2-priority 2>/dev/null || true').decode().splitlines()
+    candidates = _hy2_candidates(profiles, selected_tag, current_tag, priority)
+    previous = ssh('cat /etc/happvpn/sing-box.json')
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode='w', format=tarfile.USTAR_FORMAT) as bundle:
+        for node, config in profiles:
+            content = json.dumps(config, separators=(',', ':')).encode()
+            entry = tarfile.TarInfo(f'{node["tag"]}.json')
+            entry.size = len(content)
+            entry.mode = 0o600
+            bundle.addfile(entry, io.BytesIO(content))
+    ssh('umask 077; rm -rf /etc/happvpn/hy2-profiles.stage; '
+        'mkdir /etc/happvpn/hy2-profiles.stage && '
+        'tar -xf - -C /etc/happvpn/hy2-profiles.stage',
+        stdin=archive.getvalue(), timeout=30)
+    verified = []
+    chosen = None
+    chosen_ip = None
+    commit_started = False
+    committed = False
+    try:
+        for node, _ in candidates:
+            tag = node['tag']
+            try:
+                exit_ip = _hy2_switch(f'/etc/happvpn/hy2-profiles.stage/{tag}.json')
+            except Exception:
+                if selected_tag and tag == selected_tag:
+                    break
+                continue
+            verified.append(tag)
+            if chosen is None:
+                chosen = node
+                chosen_ip = exit_ip
+            if len(verified) >= 2:
+                break
+        if chosen is None:
+            raise RuntimeError('Yeni Hysteria2 sunucularının VPN çıkışı doğrulanamadı; '
+                               'önceki profil korundu.')
+        _hy2_switch(f'/etc/happvpn/hy2-profiles.stage/{chosen["tag"]}.json')
+        nodes = [node for node, _ in profiles]
+        ssh('umask 077; cat > /etc/happvpn/nodes.json.new',
+            stdin=json.dumps(nodes, ensure_ascii=False).encode(), timeout=20)
+        ssh('umask 077; cat > /etc/happvpn/hy2-priority.new',
+            stdin=('\n'.join(verified) + '\n').encode(), timeout=20)
+        expiry = expires_at if isinstance(expires_at, int) and expires_at > int(time.time()) else 0
+        ssh('/etc/happvpn/mode.sh vpn', timeout=45)
+        ssh('set -e; '
+            'cp /etc/happvpn/nodes.json /etc/happvpn/nodes.json.previous; '
+            'cp /etc/happvpn/hy2-priority /etc/happvpn/hy2-priority.previous; '
+            'cp /etc/happvpn/active-outbound /etc/happvpn/active-outbound.previous; '
+            'cp /etc/happvpn/expires-at /etc/happvpn/expires-at.previous; '
+            'cp /etc/happvpn/selection-mode /etc/happvpn/selection-mode.previous; '
+            'rm -rf /etc/happvpn/hy2-profiles.previous', timeout=30)
+        commit_started = True
+        ssh('set -e; '
+            'mv /etc/happvpn/hy2-profiles /etc/happvpn/hy2-profiles.previous; '
+            'mv /etc/happvpn/hy2-profiles.stage /etc/happvpn/hy2-profiles; '
+            'mv /etc/happvpn/nodes.json.new /etc/happvpn/nodes.json; '
+            'mv /etc/happvpn/hy2-priority.new /etc/happvpn/hy2-priority; '
+            f'printf %s {chosen["tag"]} > /etc/happvpn/active-outbound; '
+            f'printf %s {expiry} > /etc/happvpn/expires-at; '
+            'printf auto > /etc/happvpn/selection-mode', timeout=30)
+        committed = True
+    finally:
+        if not committed:
+            restore = ('if [ -d /etc/happvpn/hy2-profiles.previous ]; then '
+                'rm -rf /etc/happvpn/hy2-profiles; '
+                'mv /etc/happvpn/hy2-profiles.previous /etc/happvpn/hy2-profiles; fi; '
+                'for name in nodes.json hy2-priority active-outbound expires-at selection-mode; do '
+                'if [ -s /etc/happvpn/$name.previous ]; then '
+                'mv /etc/happvpn/$name.previous /etc/happvpn/$name; fi; done; '
+                ) if commit_started else ''
+            ssh(restore + 'umask 077; cat > /etc/happvpn/sing-box.json && '
+                '/etc/init.d/happ-sing restart; '
+                'rm -rf /etc/happvpn/hy2-profiles.stage; '
+                'rm -f /etc/happvpn/nodes.json.new /etc/happvpn/hy2-priority.new',
+                stdin=previous, timeout=30)
+            _wait_sing_ready()
+            if previous_mode == 'direct':
+                ssh('/etc/happvpn/mode.sh direct', timeout=45)
+    emit({'ok': True, 'count': len(profiles), 'exitIP': chosen_ip,
+          'tag': chosen['tag'],
+          'note': f'Hysteria2 kuruldu; {len(verified)} sunucunun VPN çıkışı doğrulandı.'})
+
+
+def _sing_config(outbound):
+    tag = outbound['tag']
+    return {'log': {'level': 'warn'},
+            'inbounds': [
+                {'type': 'socks', 'tag': 'socks-in', 'listen': '127.0.0.1', 'listen_port': 1080},
+                {'type': 'redirect', 'tag': 'redirect-in', 'listen': '0.0.0.0', 'listen_port': 12345}],
+            'outbounds': [outbound], 'route': {'final': tag}}
+
+
+def parse_backup_candidates(source):
+    source = source.strip()
+    parsed = urllib.parse.urlsplit(source)
+    if parsed.scheme != 'https' or not parsed.hostname:
+        raise ValueError('Yedek abonelik HTTPS adresi olmalı.')
+    content = fetch_subscription(source)
+    parts = parsed.hostname.lower().split('.')
+    slug = re.sub(r'[^a-z0-9]+', '-', parts[-2] if len(parts) > 1 else parts[0]).strip('-')[:16]
+    if not slug:
+        raise ValueError('Abonelik sağlayıcısının adı geçersiz.')
+    candidates = []
+    counts = Counter()
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith('ss://'):
+            try:
+                name, server = _parse_ss_uri(line, allow_2022=True)
+            except ValueError:
+                continue
+            tag = f'ss-{slug}-{counts["ss"]}'
+            counts['ss'] += 1
+            outbound = {'type': 'shadowsocks', 'tag': tag,
+                        'server': server['server'], 'server_port': server['server_port'],
+                        'method': server['method'], 'password': server['password']}
+            node = {'tag': tag, 'name': f'{slug} · {name}'[:80],
+                    'address': server['server'], 'port': server['server_port'],
+                    'country': '', 'protocol': 'Shadowsocks'}
+            candidates.append((node, _sing_config(outbound)))
+        elif line.startswith(('hysteria2://', 'hy2://')):
+            try:
+                original, config = parse_hy2_profiles(line)[0]
+            except ValueError:
+                continue
+            tag = f'hy2-{slug}-{counts["hy2"]}'
+            counts['hy2'] += 1
+            config['outbounds'][0]['tag'] = tag
+            config['route']['final'] = tag
+            node = {**original, 'tag': tag, 'name': f'{slug} · {original["name"]}'[:80]}
+            candidates.append((node, config))
+    if not candidates:
+        raise ValueError('Abonelikte desteklenen Shadowsocks veya Hysteria2 profili bulunamadı.')
+    if len(candidates) > 50:
+        raise ValueError('Profil listesi çok büyük.')
+    # Try the lightweight encrypted TCP fallback first. Keep one working
+    # endpoint per address and protocol so a Hysteria2 profile sharing the
+    # Shadowsocks host still gets tested as a separate fallback.
+    return sorted(candidates, key=lambda entry: entry[0]['protocol'] != 'Shadowsocks')
+
+
+def append_backup(source):
+    if not sing_backend():
+        raise RuntimeError('Bu router sürümünde karışık protokol yedeği kurulamıyor.')
+    candidates = parse_backup_candidates(source)
+    old_config = ssh('cat /etc/happvpn/sing-box.json')
+    old_nodes = json.loads(ssh('cat /etc/happvpn/nodes.json').decode('utf-8'))
+    old_priority = ssh('cat /etc/happvpn/hy2-priority').decode('ascii').splitlines()
+    old_selection = ssh('cat /etc/happvpn/selection-mode').decode('ascii').strip()
+    try:
+        _sing_exit_probe()
+        old_exit_worked = True
+    except Exception:
+        old_exit_worked = False
+    existing_endpoints = {(node.get('address'), node.get('protocol'))
+                          for node in old_nodes}
+    tested = False
+    verified = []
+    last_error = None
+    successful_endpoints = set()
+    ssh('printf manual > /etc/happvpn/selection-mode', timeout=15)
+    try:
+        for node, config in candidates:
+            endpoint = (node['address'], node['protocol'])
+            if endpoint in existing_endpoints or endpoint in successful_endpoints:
+                continue
+            payload = json.dumps(config, separators=(',', ':')).encode('utf-8')
+            try:
+                ssh('umask 077; cat > /tmp/happ-backup-candidate.json && '
+                    '/usr/bin/sing-box check -c /tmp/happ-backup-candidate.json',
+                    stdin=payload, timeout=30)
+                tested = True
+                exit_ip, delay = _hy2_switch('/tmp/happ-backup-candidate.json', measure=True)
+            except Exception as exc:
+                last_error = exc
+                continue
+            node['delay'] = delay
+            node['lastTry'] = int(time.time())
+            verified.append((node, config, exit_ip))
+            successful_endpoints.add(endpoint)
+            if len(successful_endpoints) >= 2:
+                break
+    finally:
+        try:
+            if tested:
+                ssh('umask 077; cat > /etc/happvpn/sing-box.json && '
+                    '/etc/init.d/happ-sing restart', stdin=old_config, timeout=30)
+                _wait_sing_ready()
+                if old_exit_worked:
+                    _sing_exit_probe()
+            ssh('rm -f /tmp/happ-backup-candidate.json', timeout=15)
+        finally:
+            if old_selection == 'auto':
+                ssh('printf auto > /etc/happvpn/selection-mode', timeout=15)
+    if not verified:
+        raise RuntimeError('Yeni abonelikte router üzerinden çalışan yedek bulunamadı; '
+                           'mevcut VPN korundu.') from last_error
+    incoming_tags = {node['tag'] for node, _, _ in verified}
+    merged_nodes = [node for node in old_nodes if node.get('tag') not in incoming_tags]
+    merged_nodes.extend(node for node, _, _ in verified)
+    priority = [tag for tag in old_priority if tag not in incoming_tags]
+    priority.extend(node['tag'] for node, _, _ in verified)
+    for node, config, _ in verified:
+        tag = node['tag']
+        ssh(f'umask 077; cat > /etc/happvpn/hy2-profiles/{tag}.json.new && '
+            f'chmod 600 /etc/happvpn/hy2-profiles/{tag}.json.new && '
+            f'mv /etc/happvpn/hy2-profiles/{tag}.json.new '
+            f'/etc/happvpn/hy2-profiles/{tag}.json',
+            stdin=json.dumps(config, separators=(',', ':')).encode('utf-8'), timeout=20)
+    ssh('umask 077; cat > /etc/happvpn/nodes.json.new',
+        stdin=json.dumps(merged_nodes, ensure_ascii=False).encode('utf-8'), timeout=20)
+    ssh('umask 077; cat > /etc/happvpn/hy2-priority.new',
+        stdin=('\n'.join(priority) + '\n').encode('ascii'), timeout=20)
+    ssh('mv /etc/happvpn/nodes.json.new /etc/happvpn/nodes.json && '
+        'mv /etc/happvpn/hy2-priority.new /etc/happvpn/hy2-priority', timeout=20)
+    note = (f'{len(verified)} yeni yedek doğrulandı; çalışan VPN profili korundu.'
+            if old_exit_worked else
+            f'{len(verified)} yeni yedek doğrulandı; eski VPN çıkışı çalışmıyordu.')
+    emit({'ok': True, 'count': len(verified), 'nodes': [node for node, _, _ in verified],
+          'note': note})
+
+
 def _cpu_percent(first, second):
     try:
         start, end = (sample.split()[1:9] for sample in (first, second))
@@ -536,10 +1079,44 @@ def _cpu_percent(first, second):
 
 
 def status():
-    command = '''printf '__NETDEV__\\n'; cat /proc/net/dev; printf '\\n__LEASES__\\n'; cat /tmp/dhcp.leases 2>/dev/null; printf '\\n__STATIONS__\\n'; iw dev phy0-ap0 station dump 2>/dev/null; printf '\\n__NEIGH__\\n'; ip neigh show dev br-lan; printf '\\n__USAGE__\\n'; cat /tmp/happvpn/usage-today.tsv 2>/dev/null; printf '\\n__BLOCKED__\\n'; cat /etc/happvpn/blocked-macs 2>/dev/null; printf '\\n__PROBES__\\n'; cat /tmp/happvpn/probe-results.tsv 2>/dev/null; printf '\\n__METRICS__\\n'; printf '\\n__NODES__\\n'; cat /etc/happvpn/nodes.json 2>/dev/null; printf '\\n__ACTIVE__\\n'; cat /etc/happvpn/active-outbound 2>/dev/null || echo happ-vpn; printf '\\n__SELECTION__\\n'; if test -x /etc/happvpn/switch-node.sh && crontab -l 2>/dev/null | grep -q '/etc/happvpn/switch-node.sh auto'; then cat /etc/happvpn/selection-mode 2>/dev/null || echo auto; else echo unavailable; fi; printf '\\n__CONFIGURED__\\n'; for file in /etc/happvpn/profiles/ss-*.json; do [ -s "$file" ] && basename "$file" .json; done; printf '\\n__SYSTEM__\\n'; cat /proc/uptime; if netstat -lnt | grep -q ':1080 ' && netstat -lnt | grep -q ':12345 '; then echo ready; else echo starting; fi; cat /etc/happvpn/expires-at 2>/dev/null || echo 0; cat /etc/happvpn/mode 2>/dev/null || echo vpn; printf '\\n__CPU1__\\n'; head -n 1 /proc/stat; sleep 1; printf '\\n__CPU2__\\n'; head -n 1 /proc/stat; printf '\\n__MEMINFO__\\n'; cat /proc/meminfo'''
+    command = r'''printf '__NETDEV__\n'; cat /proc/net/dev
+printf '\n__LEASES__\n'; cat /tmp/dhcp.leases 2>/dev/null
+printf '\n__STATIONS__\n'; iw dev phy0-ap0 station dump 2>/dev/null
+printf '\n__NEIGH__\n'; ip neigh show dev br-lan
+printf '\n__USAGE__\n'; cat /tmp/happvpn/usage-today.tsv 2>/dev/null
+printf '\n__BLOCKED__\n'; cat /etc/happvpn/blocked-macs 2>/dev/null
+printf '\n__PROBES__\n'; cat /tmp/happvpn/probe-results.tsv 2>/dev/null
+printf '\n__METRICS__\n'
+printf '\n__NODES__\n'; cat /etc/happvpn/nodes.json 2>/dev/null
+printf '\n__ACTIVE__\n'; cat /etc/happvpn/active-outbound 2>/dev/null || echo happ-vpn
+printf '\n__SING__\n'
+if test -x /usr/bin/sing-box && test -d /etc/happvpn/hy2-profiles; then echo yes; else echo no; fi
+printf '\n__HY2CONFIGURED__\n'
+for file in /etc/happvpn/hy2-profiles/hy2-*.json /etc/happvpn/hy2-profiles/ss-*.json; do [ -s "$file" ] && basename "$file" .json; done
+printf '\n__HY2PRIORITY__\n'; cat /etc/happvpn/hy2-priority 2>/dev/null
+printf '\n__HY2LATENCY__\n'; cat /tmp/happvpn/hy2-latency.tsv 2>/dev/null
+printf '\n__SELECTION__\n'
+if test -x /usr/bin/sing-box && test -d /etc/happvpn/hy2-profiles; then
+    cat /etc/happvpn/selection-mode 2>/dev/null || echo unavailable
+elif test -x /etc/happvpn/switch-node.sh && crontab -l 2>/dev/null | grep -q '/etc/happvpn/switch-node.sh auto'; then
+    cat /etc/happvpn/selection-mode 2>/dev/null || echo auto
+else
+    echo unavailable
+fi
+printf '\n__CONFIGURED__\n'
+for file in /etc/happvpn/profiles/ss-*.json; do [ -s "$file" ] && basename "$file" .json; done
+printf '\n__WANSTATUS__\n'; ifstatus wan 2>/dev/null
+printf '\n__SYSTEM__\n'; cat /proc/uptime
+if netstat -lnt | grep -q ':1080 ' && netstat -lnt | grep -q ':12345 '; then echo ready; else echo starting; fi
+cat /etc/happvpn/expires-at 2>/dev/null || echo 0
+cat /etc/happvpn/mode 2>/dev/null || echo vpn
+printf '\n__CPU1__\n'; head -n 1 /proc/stat
+sleep 1
+printf '\n__CPU2__\n'; head -n 1 /proc/stat
+printf '\n__MEMINFO__\n'; cat /proc/meminfo'''
     raw = ssh(command, timeout=35).decode('utf-8', 'replace')
     sections = {}
-    pieces = re.split(r'__(NETDEV|LEASES|STATIONS|NEIGH|USAGE|BLOCKED|PROBES|METRICS|NODES|ACTIVE|SELECTION|CONFIGURED|SYSTEM|CPU1|CPU2|MEMINFO)__\n', raw)
+    pieces = re.split(r'__(NETDEV|LEASES|STATIONS|NEIGH|USAGE|BLOCKED|PROBES|METRICS|NODES|ACTIVE|SING|HY2CONFIGURED|HY2PRIORITY|HY2LATENCY|SELECTION|CONFIGURED|WANSTATUS|SYSTEM|CPU1|CPU2|MEMINFO)__\n', raw)
     for index in range(1, len(pieces) - 1, 2):
         sections[pieces[index]] = pieces[index + 1].strip()
     netdev = {}
@@ -555,6 +1132,7 @@ def status():
         columns = line.split()
         if len(columns) >= 4:
             lease_by_mac[columns[1].lower()] = {'ip': columns[2], 'name': columns[3]}
+    sing_mode = sections.get('SING', '').strip() == 'yes'
     devices = []
     for station in re.split(r'(?=^Station )', sections.get('STATIONS', ''), flags=re.M):
         match = re.search(r'^Station ([0-9a-f:]+)', station, re.M)
@@ -565,6 +1143,12 @@ def status():
         for field, label in (('rx bytes', 'uploaded'), ('tx bytes', 'downloaded')):
             number = re.search(rf'^\s*{re.escape(field)}:\s*(\d+)', station, re.M)
             item[label] = int(number.group(1)) if number else 0
+        link_rate = re.search(r'^\s*tx bitrate:\s*([0-9.]+)\s*MBit/s', station, re.M)
+        if link_rate:
+            item['wifiLinkMbps'] = float(link_rate.group(1))
+        signal = re.search(r'^\s*signal:\s*(-?\d+)', station, re.M)
+        if signal:
+            item['wifiSignalDbm'] = int(signal.group(1))
         devices.append(item)
     for line in sections.get('NEIGH', '').splitlines():
         match = re.search(r'^(\S+) dev br-lan lladdr ([0-9a-f:]+)', line)
@@ -605,8 +1189,33 @@ def status():
             except ValueError:
                 continue
     configured = set(sections.get('CONFIGURED', '').splitlines())
+    verified_hy2 = set()
+    if sing_mode:
+        configured = set(sections.get('HY2CONFIGURED', '').splitlines())
+        verified_hy2 = set(sections.get('HY2PRIORITY', '').splitlines())
+    hy2_latency = {}
+    for line in sections.get('HY2LATENCY', '').splitlines():
+        parts = line.split('\t')
+        if len(parts) == 3 and re.fullmatch(r'(?:hy2|ss)-[a-z0-9-]+', parts[0]):
+            try:
+                delay, measured = int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            if 0 <= delay <= 60000 and 0 <= time.time() - measured <= 1800:
+                hy2_latency[parts[0]] = (delay, measured)
     active_outbound = sections.get('ACTIVE', '').strip() or 'happ-vpn'
+    system = sections.get('SYSTEM', '').splitlines()
+    vpn_running = len(system) >= 2 and system[1].strip() == 'ready'
     for node in nodes:
+        if sing_mode:
+            node['alive'] = node['tag'] in verified_hy2
+            if node['tag'] in hy2_latency:
+                node['delay'], node['lastTry'] = hy2_latency[node['tag']]
+            else:
+                node['delay'] = node.get('delay')
+                node['lastTry'] = node.get('lastTry')
+            node['configured'] = node['tag'] in configured
+            continue
         observation = observations.get(node['tag'], tcp_probes.get(node['tag'], {}))
         node['alive'] = observation.get('alive')
         node['delay'] = observation.get('delay') if observation.get('alive') else None
@@ -618,7 +1227,6 @@ def status():
     stats = metrics.get('stats', {}).get('inbound', {}).get('tproxy', {})
     vpn_bytes = ({'rx': stats.get('downlink', 0), 'tx': stats.get('uplink', 0)}
                  if metrics else None)
-    system = sections.get('SYSTEM', '').splitlines()
     memory = {match.group(1): int(match.group(2)) for match in re.finditer(
         r'(?m)^(MemTotal|MemAvailable|MemFree|Buffers|Cached):\s*(\d+)\s+kB',
         sections.get('MEMINFO', ''))}
@@ -634,18 +1242,26 @@ def status():
     selection_mode = sections.get('SELECTION', '').strip()
     if selection_mode not in ('auto', 'manual'):
         selection_mode = 'unavailable'
-    emit({'ok': True, 'vpnRunning': len(system) >= 2 and system[1].strip() == 'ready',
+    try:
+        wan_status = json.loads(sections.get('WANSTATUS') or '{}')
+    except json.JSONDecodeError:
+        wan_status = {}
+    wan_ipv4 = next((entry.get('address') for entry in wan_status.get('ipv4-address', [])
+                     if entry.get('address')), None)
+    emit({'ok': True, 'vpnRunning': vpn_running,
           'uptimeSeconds': float(system[0].split()[0]) if system else 0,
           'cpuPercent': _cpu_percent(sections.get('CPU1', ''), sections.get('CPU2', '')),
           'memoryUsedBytes': max(0, memory_total - memory_available) * 1024 if memory_total else None,
           'memoryTotalBytes': memory_total * 1024 if memory_total else None,
           'wifi': netdev.get('phy0-ap0', {}), 'wan': netdev.get('eth0.2', {}),
+          'wanUp': wan_status.get('up') is True, 'wanIPv4': wan_ipv4,
           'vpnBytes': vpn_bytes, 'devices': devices, 'blockedMACs': blocked_macs,
           'nodes': nodes,
           'wifiDownloadToday': sum(item['downloadToday'] for item in usage.values()),
-          'best': best['tag'] if best else 'happ-vpn',
-          'fallback': active_outbound == 'happ-vpn',
-          'activeOutbound': active_outbound, 'metricsAvailable': bool(metrics),
+          'best': active_outbound if sing_mode and vpn_running else (best['tag'] if best else 'happ-vpn'),
+          'fallback': False if sing_mode else active_outbound == 'happ-vpn',
+          'activeOutbound': active_outbound, 'singBackend': sing_mode,
+          'metricsAvailable': bool(metrics),
           'selectionMode': selection_mode,
           'expiresAt': expires_at,
           'mode': mode,
@@ -733,6 +1349,21 @@ def set_expiry(expires_at):
 def set_mode(mode):
     if mode not in ('vpn', 'direct'):
         raise ValueError('Geçersiz internet modu.')
+    if sing_backend():
+        if mode == 'vpn':
+            raw_expiry = ssh('cat /etc/happvpn/expires-at 2>/dev/null || echo 0').decode().strip()
+            expires_at = int(raw_expiry) if raw_expiry.isdecimal() else 0
+            if expires_at and int(time.time()) >= expires_at:
+                raise ValueError('Abonelik süresi dolmuş. Yeni bitiş tarihini kaydedin.')
+            ssh('/etc/init.d/happ-sing start', timeout=20)
+            time.sleep(2)
+            _sing_exit_probe()
+            ssh('/etc/happvpn/mode.sh vpn', timeout=45)
+        else:
+            ssh('/etc/happvpn/mode.sh direct', timeout=45)
+            ssh('/etc/init.d/happ-sing stop', timeout=20)
+        emit({'ok': True, 'note': 'Router internet modu değiştirildi.', 'mode': mode})
+        return
     if mode == 'vpn':
         expires_at = int(ssh('cat /etc/happvpn/expires-at').decode('ascii').strip())
         if int(time.time()) >= expires_at:
@@ -743,8 +1374,29 @@ def set_mode(mode):
 
 
 def select_node(tag=None):
-    if tag is not None and not re.fullmatch(r'ss-\d{2,3}', tag):
+    if tag is not None and not re.fullmatch(r'(?:ss-[a-z0-9-]+|hy2-[a-z0-9-]+)', tag):
         raise ValueError('Sunucu seçimi geçersiz.')
+    if sing_backend():
+        if tag is None:
+            ssh('printf auto > /etc/happvpn/selection-mode', timeout=15)
+            emit({'ok': True, 'note': 'VPN otomatik geçişi açıldı.'})
+            return
+        available = ssh(f'test -s /etc/happvpn/hy2-profiles/{tag}.json && echo yes || true',
+                        timeout=15).strip()
+        if available != b'yes':
+            raise ValueError('Seçilen VPN profili router üzerinde yok.')
+        previous = ssh('cat /etc/happvpn/sing-box.json')
+        try:
+            exit_ip = _hy2_switch(f'/etc/happvpn/hy2-profiles/{tag}.json')
+        except Exception:
+            ssh('umask 077; cat > /etc/happvpn/sing-box.json && '
+                '/etc/init.d/happ-sing restart', stdin=previous, timeout=30)
+            _wait_sing_ready()
+            raise RuntimeError('Seçilen sunucunun VPN çıkışı doğrulanamadı; önceki profil korundu.')
+        ssh(f'printf %s {tag} > /etc/happvpn/active-outbound; '
+            'printf manual > /etc/happvpn/selection-mode', timeout=15)
+        emit({'ok': True, 'exitIP': exit_ip, 'note': 'VPN sunucusu seçildi.'})
+        return
     available = ssh('test -x /etc/happvpn/switch-node.sh && '
                     'test -s /etc/happvpn/node-helper.lua && echo ready || true',
                     timeout=15).decode('ascii').strip()
@@ -841,7 +1493,7 @@ def main():
     parser.add_argument('command', choices=['status', 'preview', 'profile-test', 'test', 'apply', 'expiry',
                                             'mode-vpn', 'mode-direct', 'install', 'logs',
                                             'backup-list', 'backup-now', 'backup-read',
-                                            'select-node', 'auto-node',
+                                            'select-node', 'auto-node', 'append-backup',
                                             'block-device', 'unblock-device'])
     parser.add_argument('--url')
     parser.add_argument('--expires', type=int)
@@ -853,7 +1505,7 @@ def main():
         if args.command == 'status':
             status()
         elif args.command == 'install':
-            install_helpers()
+            install_sing_helpers() if sing_backend() else install_helpers()
         elif args.command == 'logs':
             diagnostics()
         elif args.command == 'backup-list':
@@ -862,16 +1514,18 @@ def main():
             backup_now()
         elif args.command == 'backup-read':
             backup_read(args.date)
-        elif args.command in ('preview', 'profile-test', 'apply'):
+        elif args.command in ('preview', 'profile-test', 'apply', 'append-backup'):
             url = sys.stdin.read().strip() if args.url == '-' else args.url
             if not url:
                 raise ValueError('Abonelik adresini girin.')
-            if args.command == 'preview':
+            if args.command == 'append-backup':
+                append_backup(url)
+            elif args.command == 'preview':
                 node_preview(url)
             elif args.command == 'profile-test':
-                probe_profile(url, args.tag)
+                probe_hy2_profile(url, args.tag) if sing_backend() else probe_profile(url, args.tag)
             else:
-                install_profile(url, args.expires, args.tag)
+                install_hy2_profile(url, args.expires, args.tag) if sing_backend() else install_profile(url, args.expires, args.tag)
         elif args.command == 'test':
             active_test()
         elif args.command == 'expiry':
