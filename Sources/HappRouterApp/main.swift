@@ -70,6 +70,7 @@ private struct RouterStatus: Decodable {
     let fallback: Bool
     let activeOutbound: String
     let singBackend: Bool?
+    let autoGroup: [String]?
     let selectionMode: String?
     let metricsAvailable: Bool
     let expiresAt: Int
@@ -112,6 +113,11 @@ private enum Backend {
         if let mac { arguments += ["--mac", mac] }
         if let date { arguments += ["--date", date] }
         process.arguments = arguments
+        let hwid = (UserDefaults.standard.string(forKey: "hwidOverride") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hwid.isEmpty {
+            process.environment = ProcessInfo.processInfo.environment.merging(["HAPP_HWID": hwid]) { $1 }
+        }
         let output = Pipe()
         let error = Pipe()
         process.standardOutput = output
@@ -137,29 +143,36 @@ private enum Backend {
     }
 }
 
+private enum DeviceHWID {
+    // Same value routerctl.py sends as x-hwid when fetching subscriptions.
+    static let value: String = {
+        guard let data = try? Backend.run("hwid"),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = json["hwid"] as? String else { return "—" }
+        return id
+    }()
+}
+
 private enum SecretStore {
     private static let service = "HappRouter.subscription"
     private static let additionalService = "HappRouter.additionalSubscription"
     private static let backupService = "HappRouter.backupSubscription"
+    // Plain 0600 files instead of Keychain: ad-hoc signed builds re-trigger the Keychain password prompt.
+    private static func file(_ service: String) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HappRouter/\(service)")
+    }
     private static func read(service: String) -> String {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service,
-                                    kSecReturnData as String: true,
-                                    kSecMatchLimit as String: kSecMatchLimitOne]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        (try? String(contentsOf: file(service), encoding: .utf8)) ?? ""
     }
     private static func write(_ value: String, service: String) {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service]
-        SecItemDelete(query as CFDictionary)
-        if value.isEmpty { return }
-        let item: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                   kSecAttrService as String: service,
-                                   kSecValueData as String: Data(value.utf8)]
-        SecItemAdd(item as CFDictionary, nil)
+        let url = file(service)
+        if value.isEmpty { try? FileManager.default.removeItem(at: url); return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        try? Data(value.utf8).write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
     static func read() -> String { read(service: service) }
     static func readAdditional() -> String { read(service: additionalService) }
@@ -360,7 +373,7 @@ private final class DashboardModel: ObservableObject {
         guard !busy else { return }
         busy = true
         serverActionError = nil
-        notify(tag == nil ? "En düşük gecikmeli sunucu seçiliyor…" : "Seçilen sunucu test ediliyor…")
+        notify(tag == nil ? "Sunucular taranıyor, en hızlısı seçilecek (birkaç dakika)…" : "Seçilen sunucu test ediliyor…")
         Task {
             do {
                 let data = try await Task.detached(priority: .utility) {
@@ -730,10 +743,6 @@ private func rate(_ value: Double?) -> String {
     return String(format: "%.0f KB/sn", value / 1024)
 }
 
-private func latencyColor(_ ms: Double) -> Color {
-    ms < 150 ? Theme.accent : (ms < 400 ? .orange : .red)
-}
-
 // MARK: - Ortak bileşenler
 
 private enum Theme {
@@ -996,22 +1005,59 @@ private enum AppPage: String, CaseIterable, Identifiable {
         case .diagnostics: "stethoscope"
         }
     }
+    var subtitle: String {
+        switch self {
+        case .overview: "Her şeyin özeti. Bir kutuya tıklayınca ayrıntısı açılır."
+        case .vpn: "Etkin sunucu, çalışan sunucular ve abonelik."
+        case .router: "İnternet modu, router sağlığı ve trafik."
+        case .devices: "Bağlı cihazlar, bugünkü kullanım ve engelleme."
+        case .diagnostics: "Sorun olduğunda: bağlantı denetimi, rapor ve günlükler."
+        }
+    }
 }
 
 private struct ContentView: View {
     @StateObject private var model = DashboardModel()
     @AppStorage("HappRouterAppearance") private var appearance = "system"
+    @AppStorage("hwidOverride") private var hwidOverride = ""
     @State private var selectedPage: AppPage? = .overview
     @State private var confirmDirect = false
     @State private var showHelpersSheet = false
     @State private var showServerHelp = false
+    @State private var showSetup = false
     private let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
-    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-    private let statColumns = [GridItem(.adaptive(minimum: 168), spacing: 12)]
+    private let grid3 = Array(repeating: GridItem(.flexible(), spacing: 12), count: 3)
+    private let grid4 = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
     private var page: AppPage { selectedPage ?? .overview }
     private var isDirect: Bool { model.status?.mode == "direct" }
     private var vpnRunning: Bool { model.status?.vpnRunning == true }
+    /// sing-box arka ucu: ms, sunucu üzerinden yapılan tam deneme isteğinin süresi (TCP ping değil).
+    private var slowProbe: Bool { model.status?.singBackend == true }
+    private var nodes: [Node] { model.status?.nodes ?? [] }
+    private var aliveNodes: [Node] {
+        nodes.filter { $0.alive == true }.sorted { ($0.delay ?? .infinity) < ($1.delay ?? .infinity) }
+    }
+    private var activeNode: Node? { nodes.first { $0.tag == model.status?.activeOutbound } }
+    private var selectionText: String {
+        switch model.status?.selectionMode {
+        case "manual": "Elle seçildi"
+        case "unavailable": "Seçim kapalı"
+        default: "Otomatik seçim"
+        }
+    }
+    private var isAutoGroup: Bool { model.status?.activeOutbound == "auto" }
+    private var activeServerName: String {
+        if isDirect { return "Kullanılmıyor" }
+        if isAutoGroup { return "Otomatik grup · \(model.status?.autoGroup?.count ?? 0) sunucu" }
+        return activeNode?.name ?? (model.status == nil ? "—" : "Bilinmiyor")
+    }
+    private var activeServerCaption: String {
+        if isDirect { return "Normal internet açık" }
+        if isAutoGroup { return "En hızlısını kullanır, düşeni kendisi değiştirir" }
+        guard let delay = activeNode?.delay else { return selectionText }
+        return "\(Int(delay)) ms · \(selectionText)"
+    }
     private var vpnExitText: String {
         if isDirect { return "Normal internet" }
         if let ip = model.exitIP { return ip }
@@ -1025,6 +1071,11 @@ private struct ContentView: View {
             return "Son ölçüm: \(date.formatted(date: .omitted, time: .shortened))"
         }
         return model.exitError ?? "Router üzerinden IPv4 çıkışı ölçülür."
+    }
+
+    private func latencyTint(_ ms: Double) -> Color {
+        let (fast, ok): (Double, Double) = slowProbe ? (1500, 3000) : (150, 400)
+        return ms < fast ? .green : (ms < ok ? .orange : .red)
     }
 
     var body: some View {
@@ -1042,7 +1093,7 @@ private struct ContentView: View {
                     case .diagnostics: diagnosticsPage
                     }
                 }
-                .frame(maxWidth: page == .devices ? 760 : 940, alignment: .leading)
+                .frame(maxWidth: 980, alignment: .leading)
                 .padding(.horizontal, 28)
                 .padding(.top, 20)
                 .padding(.bottom, 24)
@@ -1120,6 +1171,16 @@ private struct ContentView: View {
         .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 250)
     }
 
+    /// Kenar çubuğunda sayfayı açmadan görülen küçük sayaç.
+    private func sidebarCount(_ item: AppPage) -> String? {
+        guard let status = model.status else { return nil }
+        switch item {
+        case .vpn: return nodes.isEmpty ? nil : "\(aliveNodes.count)/\(nodes.count)"
+        case .devices: return "\(status.devices.count)"
+        default: return nil
+        }
+    }
+
     private func sidebarButton(_ item: AppPage) -> some View {
         let selected = page == item
         return Button { selectedPage = item } label: {
@@ -1135,11 +1196,15 @@ private struct ContentView: View {
                     .font(selected ? AppFont.semiBold(13) : AppFont.medium(13))
                     .foregroundStyle(selected ? Theme.accent : Color.primary)
                 Spacer(minLength: 0)
+                if let count = sidebarCount(item) {
+                    Text(count).font(AppFont.semiBold(11)).monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: 44)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? Color.white : Color.clear,
+            .background(selected ? Theme.accent.opacity(0.10) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 10))
             .contentShape(RoundedRectangle(cornerRadius: 10))
         }
@@ -1167,7 +1232,10 @@ private struct ContentView: View {
 
     private var pageHeader: some View {
         HStack(alignment: .top, spacing: 16) {
-            Text(page.title).font(AppFont.display(28))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(page.title).font(AppFont.display(28))
+                Text(page.subtitle).font(AppFont.regular(13)).foregroundStyle(.secondary)
+            }
             Spacer()
             Button {
                 model.refresh()
@@ -1204,6 +1272,50 @@ private struct ContentView: View {
         }
     }
 
+    private func sectionTitle(_ text: String, detail: String? = nil) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(text).font(AppFont.bold(16))
+            Spacer()
+            if let detail {
+                Text(detail).font(AppFont.medium(12)).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    /// Tıklanınca ilgili sayfayı açan özet kutusu.
+    private func tile(_ title: String, _ value: String, _ caption: String, symbol: String,
+                      tint: Color = Theme.accent, to target: AppPage) -> some View {
+        Button { selectedPage = target } label: {
+            StatCard(title: title, value: value, caption: caption, symbol: symbol, tint: tint)
+                .overlay(alignment: .topTrailing) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .padding(16)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+        .help("\(target.title) sayfasını aç")
+    }
+
+    /// Kartın içinde etiket, büyük değer ve açıklama.
+    private func metric(_ label: String, _ value: String, _ caption: String,
+                        tint: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(AppFont.medium(11)).foregroundStyle(.secondary)
+            Text(value)
+                .font(AppFont.bold(18)).foregroundStyle(tint)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .textSelection(.enabled)
+            Text(caption)
+                .font(AppFont.regular(11)).foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     // MARK: Durum özeti
 
     private var heroTint: Color {
@@ -1226,7 +1338,7 @@ private struct ContentView: View {
         if model.status == nil { return "Kontrol ediliyor…" }
         if isDirect { return "Normal internet açık" }
         if model.exitError != nil { return "VPN çıkışı doğrulanamadı" }
-        return vpnRunning ? "VPN servisi açık" : "VPN başlatılıyor"
+        return vpnRunning ? "VPN çalışıyor" : "VPN başlatılıyor"
     }
 
     private var heroDetail: String {
@@ -1236,9 +1348,10 @@ private struct ContentView: View {
         if model.status == nil { return "Router'dan durum bilgisi bekleniyor." }
         if isDirect { return "Asus2.0 ağındaki cihazlar VPN kullanmadan, gerçek IP adresiyle internete çıkıyor." }
         if model.exitError != nil { return "Router VPN servisi açık, fakat internet çıkışı son testte doğrulanamadı." }
-        return vpnRunning
-            ? "Asus2.0 cihazlarının internette görünen IPv4 adresi aşağıda ölçülür."
-            : "VPN servisi hazır olunca durum otomatik güncellenir."
+        guard vpnRunning else { return "VPN servisi hazır olunca durum otomatik güncellenir." }
+        if isAutoGroup { return "Asus2.0 cihazları otomatik sunucu grubunun en hızlısı üzerinden internete çıkıyor." }
+        if let name = activeNode?.name { return "Asus2.0 cihazları \(name) sunucusu üzerinden internete çıkıyor." }
+        return "Asus2.0 cihazları VPN üzerinden internete çıkıyor."
     }
 
     private var heroCard: some View {
@@ -1255,19 +1368,18 @@ private struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 16)
-            if !isDirect && model.reachable != false {
-                VStack(alignment: .trailing, spacing: 8) {
-                    Text("VPN çıkış IPv4").font(AppFont.medium(11)).foregroundStyle(.secondary)
-                    Text(vpnExitText)
-                        .font(AppFont.bold(model.exitIP == nil ? 13 : 18))
-                        .foregroundStyle(model.exitIP == nil ? .secondary : .primary)
-                        .textSelection(.enabled)
-                    Button { model.test() } label: {
-                        Label("IP'yi yeniden ölç", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(AppActionButtonStyle(prominent: true))
-                    .disabled(model.exitChecking || !vpnRunning)
+            if model.reachable == true && isDirect {
+                Button { model.changeMode("vpn") } label: {
+                    Label("VPN'i aç", systemImage: "checkmark.shield")
                 }
+                .buttonStyle(AppActionButtonStyle(prominent: true))
+                .disabled(model.busy)
+            } else if model.reachable == true && vpnRunning {
+                Button { model.test() } label: {
+                    Label(model.exitChecking ? "Ölçülüyor…" : "IP'yi yenile", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(AppActionButtonStyle(prominent: true))
+                .disabled(model.exitChecking)
             }
         }
         .padding(22)
@@ -1284,75 +1396,86 @@ private struct ContentView: View {
     private var overviewPage: some View {
         VStack(alignment: .leading, spacing: 18) {
             heroCard
-            LazyVGrid(columns: statColumns, spacing: 12) {
-                StatCard(title: "Bağlı cihaz", value: "\(model.status?.devices.count ?? 0)",
-                         caption: "Wi-Fi ve kablolu", symbol: "laptopcomputer.and.iphone")
-                StatCard(title: "Bugün indirilen", value: bytes(model.status?.wifiDownloadToday),
-                         caption: "Wi-Fi cihazları toplamı", symbol: "arrow.down.circle")
-                StatCard(title: "Wi-Fi verisi", value: bytes((model.status?.wifi.rx ?? 0) + (model.status?.wifi.tx ?? 0)),
-                         caption: "Router açıldığından beri", symbol: "wifi")
-                StatCard(title: "Abonelik", value: daysRemaining.map { "\($0) gün" } ?? "—",
-                         caption: daysRemaining == nil ? "Bitiş tarihi ayarlanmadı" : "kaldı",
-                         symbol: "calendar", tint: subscriptionTint)
+            LazyVGrid(columns: grid3, spacing: 12) {
+                tile("Aktif sunucu", activeServerName, activeServerCaption,
+                     symbol: "server.rack", to: .vpn)
+                tile("VPN çıkış IP", vpnExitText, vpnExitDetail,
+                     symbol: "globe", tint: model.exitError == nil ? Theme.accent : .orange, to: .vpn)
+                tile("Çalışan sunucu",
+                     nodes.isEmpty ? "—" : "\(aliveNodes.count) / \(nodes.count)",
+                     aliveNodes.first?.delay.map { "En hızlısı \(Int($0)) ms" } ?? "Abonelik ekle",
+                     symbol: "checklist", tint: aliveNodes.isEmpty ? .orange : Theme.accent, to: .vpn)
+                tile("Bağlı cihaz", model.status.map { "\($0.devices.count)" } ?? "—",
+                     "Bugün indirilen: \(bytes(model.status?.wifiDownloadToday))",
+                     symbol: "laptopcomputer.and.iphone", to: .devices)
+                tile("Router", "CPU \(cpuText) · RAM \(ramText)",
+                     model.status == nil ? "" : "Açık kalma: \(uptimeText)",
+                     symbol: "wifi.router", tint: (ramPercent ?? 0) >= 90 || (model.status?.cpuPercent ?? 0) >= 85 ? .orange : Theme.accent, to: .router)
+                tile("Abonelik", daysRemaining.map { $0 == 0 ? "Süre doldu" : "\($0) gün" } ?? "—",
+                     daysRemaining == nil ? "Bitiş tarihi ayarlanmadı" : "kaldı",
+                     symbol: "calendar", tint: subscriptionTint, to: .vpn)
             }
-            Card("Sistem sağlığı", symbol: "stethoscope") {
+            issuesCard
+        }
+    }
+
+    private typealias Issue = (state: HealthState, title: String, detail: String)
+
+    /// Yalnızca dikkat isteyen durumlar; her şey yolundaysa liste boş kalır.
+    private var issues: [Issue] {
+        if model.reachable == false {
+            return [(.bad, "Router erişimi", "Mac'i Asus2.0 ağına veya router'ın LAN portuna bağla")]
+        }
+        guard let status = model.status else { return [] }
+        var list: [Issue] = []
+        if status.wanUp == false {
+            list.append((.bad, "İnternet (WAN)", "Router'ın WAN portu IP almadı"))
+        }
+        if !isDirect {
+            if !status.vpnRunning { list.append((.warn, "VPN servisi", "Çalışmıyor veya başlatılıyor")) }
+            if let error = model.exitError { list.append((.warn, "VPN çıkış IP", error)) }
+            if status.selectionMode == "unavailable" {
+                list.append((.warn, "Router yardımcıları", "Sunucu seçimi için Router sayfasından güncelle"))
+            }
+            if nodes.isEmpty {
+                list.append((.warn, "Sunucular", "Abonelik eklenmemiş"))
+            } else if aliveNodes.isEmpty {
+                list.append((.bad, "Sunucular", "Çalışan sunucu yok · En iyiyi seç ile tara"))
+            } else if aliveNodes.count <= 2 {
+                list.append((.warn, "Sunucular", "Yalnızca \(aliveNodes.count) sunucu çalışıyor"))
+            }
+        }
+        if let days = daysRemaining, days <= 3 {
+            list.append((days == 0 ? .bad : .warn, "Abonelik", days == 0 ? "Süre doldu" : "\(days) gün kaldı"))
+        }
+        if let ram = ramPercent, ram >= 90 {
+            list.append((.warn, "Router belleği", "RAM %\(ram) dolu"))
+        }
+        return list
+    }
+
+    private var issuesCard: some View {
+        let list = issues
+        return Card("Dikkat edilmesi gerekenler", symbol: "stethoscope", accessory: {
+            if model.status != nil || model.reachable == false {
+                Badge(text: list.isEmpty ? "Sorun yok" : "\(list.count) uyarı",
+                      color: list.isEmpty ? Theme.accent : .orange)
+            }
+        }) {
+            if list.isEmpty {
+                Label(model.status == nil ? "Router'dan bilgi bekleniyor…" : "Her şey yolunda. Sorun çıkarsa burada görünür.",
+                      systemImage: model.status == nil ? "hourglass" : "checkmark.circle.fill")
+                    .font(AppFont.medium(13))
+                    .foregroundStyle(model.status == nil ? Color.secondary : Theme.accent)
+            } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    healthRows
-                }
-            }
-            if !isDirect && !(model.exitIP == nil && vpnRunning) {
-                Card("Sonraki adım", symbol: "lightbulb") {
-                    HStack {
-                        Text(nextStepText).font(AppFont.regular(13)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        Button(nextStepButton) { runNextStep() }
+                    ForEach(Array(list.enumerated()), id: \.offset) { index, issue in
+                        if index > 0 { Divider() }
+                        HealthRow(state: issue.state, title: issue.title, detail: issue.detail)
                     }
                 }
             }
         }
-    }
-
-    @ViewBuilder
-    private var healthRows: some View {
-        HealthRow(state: model.reachable == true ? .good : (model.reachable == false ? .bad : .unknown),
-                  title: "Router erişimi",
-                  detail: model.reachable == true ? "192.168.1.1 yanıt veriyor"
-                      : (model.reachable == false ? "Yanıt yok" : "Kontrol ediliyor"))
-        Divider()
-        HealthRow(state: isDirect ? .unknown : (vpnRunning ? .good : (model.status == nil ? .unknown : .warn)),
-                  title: "VPN servisi",
-                  detail: isDirect ? "Normal internet modunda kapalı"
-                      : (vpnRunning ? "VPN çalışıyor" : (model.status == nil ? "Bilinmiyor" : "Başlatılıyor")))
-        Divider()
-        HealthRow(state: model.exitIP != nil ? .good : (model.exitError != nil ? .warn : .unknown),
-                  title: "Çıkış IP doğrulaması",
-                  detail: model.exitIP.map { "IPv4 · \($0)" } ?? vpnExitText)
-        Divider()
-        HealthRow(state: serverHealth.state, title: "Sunucu erişimi", detail: serverHealth.detail)
-        Divider()
-        HealthRow(state: subscriptionHealth.state, title: "Abonelik süresi", detail: subscriptionHealth.detail)
-    }
-
-    private var serverHealth: (state: HealthState, detail: String) {
-        let nodes = model.status?.nodes ?? []
-        guard !nodes.isEmpty else { return (.unknown, "Sunucu listesi yok") }
-        let alive = nodes.filter { $0.alive == true }
-        if model.status?.singBackend == true {
-            guard !alive.isEmpty else { return (.bad, "Doğrulanmış VPN sunucusu yok") }
-            return (alive.count == nodes.count ? .good : .warn,
-                    "\(alive.count)/\(nodes.count) sunucu kurulumda doğrulandı")
-        }
-        guard !alive.isEmpty else { return (.bad, "Hiçbir sunucuya TCP ile ulaşılamıyor") }
-        let fastest = alive.compactMap(\.delay).min().map { " · en düşük \(Int($0)) ms" } ?? ""
-        return (alive.count == nodes.count ? .good : .warn, "\(alive.count)/\(nodes.count) sunucu erişilebilir\(fastest)")
-    }
-
-    private var subscriptionHealth: (state: HealthState, detail: String) {
-        guard let days = daysRemaining else { return (.unknown, "Bitiş tarihi ayarlanmadı") }
-        if days == 0 { return (.bad, "Süre doldu") }
-        if days <= 3 { return (.warn, "\(days) gün kaldı · yakında bitiyor") }
-        return (.good, "\(days) gün kaldı")
     }
 
     private var subscriptionTint: Color {
@@ -1360,67 +1483,27 @@ private struct ContentView: View {
         return days <= 3 ? .orange : Theme.accent
     }
 
-    private var nextStepText: String {
-        if let days = daysRemaining, days <= 3 {
-            return "Abonelik süresi dolmak üzere. Yeni sunucu profilini yükleyip bitiş tarihini güncelle."
-        }
-        if model.exitIP == nil && vpnRunning {
-            return "VPN'in gerçekten çalıştığını görmek için çıkış IP testini yap."
-        }
-        return "Sunucuyu değiştirmek ya da abonelik süresini güncellemek için VPN Ayarları sayfasını aç."
-    }
-
-    private var nextStepButton: String {
-        if let days = daysRemaining, days <= 3 { return "Sunucuyu yenile" }
-        if model.exitIP == nil && vpnRunning { return "Testi başlat" }
-        return "VPN Ayarları"
-    }
-
-    private func runNextStep() {
-        if model.exitIP == nil && vpnRunning && (daysRemaining ?? 99) > 3 {
-            model.test()
-        } else {
-            selectedPage = .vpn
-        }
-    }
-
     // MARK: VPN Ayarları
 
     private var vpnPage: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Card("Mevcut bağlantı", symbol: "checkmark.shield") {
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("İnternette görünen VPN IPv4").font(AppFont.regular(12)).foregroundStyle(.secondary)
-                        Text(vpnExitText)
-                            .font(AppFont.bold(model.exitIP == nil ? 15 : 20))
-                            .foregroundStyle(model.exitIP == nil ? .secondary : .primary)
-                            .textSelection(.enabled)
-                        Text(vpnExitDetail)
-                            .font(AppFont.regular(11))
-                            .foregroundStyle(model.exitError == nil ? Color.secondary : Color.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
+            Card {
+                HStack(alignment: .center, spacing: 18) {
+                    metric("Aktif sunucu", activeServerName, activeServerCaption)
+                    Divider().frame(height: 52)
+                    metric("İnternette görünen VPN IPv4", vpnExitText, vpnExitDetail,
+                           tint: model.exitIP == nil ? .secondary : .primary)
                     Button { model.test() } label: {
-                        Label(model.exitIP == nil ? "IP'yi ölç" : "IP'yi yenile",
-                              systemImage: "arrow.clockwise")
+                        Label(model.exitIP == nil ? "IP'yi ölç" : "IP'yi yenile", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(AppActionButtonStyle())
                     .disabled(model.exitChecking || !vpnRunning || isDirect)
                 }
-                if isDirect || !vpnRunning {
-                    Label(isDirect ? "Normal internet modunda VPN çıkış IP'si paylaşılmaz."
-                                   : "VPN servisi çalışmıyor.",
-                          systemImage: "info.circle")
-                        .font(AppFont.regular(12)).foregroundStyle(.secondary)
-                }
             }
+            serversCard
+            sectionTitle("Abonelik ayarları")
+            subscriptionCard
             serverChangeCard
             backupSubscriptionCard
-            serversCard
-            subscriptionCard
-            diagnosticsCard
         }
     }
 
@@ -1428,10 +1511,39 @@ private struct ContentView: View {
         !model.subscription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Sunucu yoksa kurulum açık gelir; varsa kapalı durur, gerekince açılır.
+    private var setupExpanded: Bool { showSetup || nodes.isEmpty }
+
     private var serverChangeCard: some View {
-        Card("Ana aboneliği kur", subtitle: "Bu işlem mevcut sunucu listesini yeniler ve VPN'i açar.",
-             symbol: "arrow.triangle.2.circlepath") {
+        Card("Ana abonelik ve HWID", subtitle: "Sunucu listesini yeniden kurar ve VPN'i açar.",
+             symbol: "arrow.triangle.2.circlepath",
+             accessory: {
+                 if !nodes.isEmpty {
+                     Button { showSetup.toggle() } label: {
+                         Label(setupExpanded ? "Gizle" : "Aç",
+                               systemImage: setupExpanded ? "chevron.up" : "chevron.down")
+                     }
+                 }
+             }) {
+            if setupExpanded { setupContent }
+        }
+    }
+
+    private var setupContent: some View {
             VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("HWID").font(AppFont.medium(12)).foregroundStyle(.secondary)
+                        TextField(DeviceHWID.value, text: $hwidOverride)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 13, design: .monospaced))
+                            .frame(maxWidth: 260)
+                    }
+                    Text(hwidOverride.trimmingCharacters(in: .whitespaces).isEmpty
+                         ? "Boş: bu Mac'in kendi ID'si (\(DeviceHWID.value)) gönderilir."
+                         : "Abonelik bu HWID ile istenir; sağlayıcıya verdiğiniz ID ile aynı olmalı.")
+                        .font(AppFont.regular(11)).foregroundStyle(.secondary)
+                }
                 VStack(alignment: .leading, spacing: 12) {
                     StepHeader(number: 1, title: "Bağlantıyı ekle",
                                done: !model.previewNodes.isEmpty, active: true)
@@ -1595,7 +1707,6 @@ private struct ContentView: View {
                     }
                 }
             }
-        }
     }
 
     private var backupSubscriptionCard: some View {
@@ -1622,54 +1733,59 @@ private struct ContentView: View {
         }
     }
 
-    private var serversCard: some View {
-        let nodes = model.status?.nodes ?? []
-        return Card("Sunucular",
-                    subtitle: isDirect ? "Normal internet etkin" : nil,
-                    symbol: "server.rack",
-                    accessory: { Badge(text: "VPN yedekleri", color: .secondary) }) {
-            HStack(spacing: 12) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 28, height: 28)
-                    .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Otomatik seçim").font(AppFont.semiBold(13))
-                    Text(model.status?.singBackend == true
-                         ? "Bağlantı kesilirse yedek sunucuya geçer"
-                         : "Erişilebilir en düşük ms")
-                        .font(AppFont.regular(11)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if model.status?.selectionMode == "unavailable" {
-                    Badge(text: "Yardımcılar gerekli", color: .orange)
-                } else if model.status?.selectionMode != "manual" {
-                    Badge(text: "Açık", color: Theme.accent)
-                } else {
-                    Button("Otomatiğe dön") { model.selectNode() }
-                        .disabled(model.busy || model.reachable != true)
-                }
+    private var serversSubtitle: String {
+        if isDirect { return "Normal internet açık; sunucular kullanılmıyor." }
+        if nodes.isEmpty { return "Abonelik ekleyince sunucular burada listelenir." }
+        return "\(aliveNodes.count) / \(nodes.count) çalışıyor · \(selectionText.lowercased()) · en hızlısı üstte"
+    }
+
+    @ViewBuilder private var serversAccessory: some View {
+        if model.status?.selectionMode == "unavailable" {
+            Badge(text: "Yardımcılar gerekli", color: .orange)
+        } else if slowProbe || model.status?.selectionMode == "manual" {
+            Button { model.selectNode() } label: {
+                Label(slowProbe ? "En iyiyi seç" : "Otomatiğe dön", systemImage: "bolt.fill")
             }
-            .padding(12)
-            .background(Theme.accent.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-            if nodes.isEmpty {
+            .buttonStyle(AppActionButtonStyle(prominent: true))
+            .disabled(model.busy || model.reachable != true)
+            .help("Tüm sunucuları dener ve en hızlı çalışana geçer. Tarama birkaç dakika sürer.")
+        } else if model.status != nil {
+            Badge(text: "Otomatik", color: Theme.accent)
+        }
+    }
+
+    private var serversCard: some View {
+        // sing-box: yalnızca gerçek çıkış testini geçenler, en hızlısı üstte.
+        let list = slowProbe ? aliveNodes : nodes
+        let hidden = nodes.count - list.count
+        return Card("Sunucular", subtitle: serversSubtitle, symbol: "server.rack",
+                    accessory: { serversAccessory }) {
+            if list.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "tray").font(.title2).foregroundStyle(.secondary)
-                    Text("Henüz sunucu listesi yok").font(AppFont.semiBold(13))
-                    Text("VPN aboneliği ekle.")
+                    Text(nodes.isEmpty ? "Henüz sunucu listesi yok" : "Çalışan sunucu yok").font(AppFont.semiBold(13))
+                    Text(nodes.isEmpty ? "Aşağıdan VPN aboneliği ekle." : "En iyiyi seç ile sunucuları tara.")
                         .font(AppFont.regular(12)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 14)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(nodes) { node in
-                        nodeRow(node)
-                        if node.id != nodes.last?.id { Divider() }
+                VStack(spacing: 2) {
+                    HStack {
+                        Text("SUNUCU")
+                        Spacer()
+                        Text("GECİKME").frame(width: 80, alignment: .trailing)
+                        Text("").frame(width: 64)
+                    }
+                    .font(AppFont.semiBold(10)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 10).padding(.bottom, 4)
+                    ForEach(list) { node in
+                        nodeRow(node, fastest: node.tag == list.first?.tag && node.delay != nil)
                     }
                 }
             }
-            if nodes.count == 1 {
-                Text("Yedek sunucu için başka bir abonelik ekle.")
+            if slowProbe && hidden > 0 {
+                Label("\(hidden) sunucu son taramada yanıt vermedi, listede gösterilmiyor.",
+                      systemImage: "eye.slash")
                     .font(AppFont.regular(11)).foregroundStyle(.secondary)
             }
             if let error = model.serverActionError {
@@ -1678,7 +1794,9 @@ private struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             DisclosureGroup {
-                Text("ms, router üzerinden yapılan son VPN çıkış testinin süresidir; canlı hız ölçümü değildir. Yedeklerin son başarılı testi kurulum sırasında yapılır. Etkin sunucu düzenli ölçülür. Hepsi kesilirse VPN koruması doğrudan internete geçişi engeller.")
+                Text(slowProbe
+                     ? "ms, router'ın bu sunucu üzerinden yaptığı son deneme isteğinin süresidir; canlı hız ölçümü değildir. Yeşil: hızlı, turuncu: orta, kırmızı: yavaş. En iyiyi seç tüm sunucuları yeniden dener. Hepsi kesilirse VPN koruması doğrudan internete geçişi engeller."
+                     : "ms, router üzerinden yapılan son VPN çıkış testinin süresidir; canlı hız ölçümü değildir. Etkin sunucu düzenli ölçülür. Hepsi kesilirse VPN koruması doğrudan internete geçişi engeller.")
                     .font(AppFont.regular(12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 6)
@@ -1688,56 +1806,53 @@ private struct ContentView: View {
         }
     }
 
-    private func nodeRow(_ node: Node) -> some View {
+    private func nodeRow(_ node: Node, fastest: Bool) -> some View {
         let alive = node.alive == true
-        let delay = node.delay ?? 0
-        let isBest = model.status?.best == node.tag && alive
         let isActive = model.status?.activeOutbound == node.tag
+            || (model.status?.activeOutbound == "auto" && model.status?.autoGroup?.contains(node.tag) == true)
         let configured = node.configured == true || (node.configured == nil && isActive)
-        return HStack(spacing: 12) {
-            Circle().fill(alive ? (node.delay == nil ? Theme.accent : latencyColor(delay))
-                                : Color.secondary.opacity(0.4))
+        let isBest = slowProbe ? fastest : (model.status?.best == node.tag && alive)
+        return HStack(spacing: 10) {
+            Circle().fill(alive ? node.delay.map(latencyTint) ?? Theme.accent : Color.secondary.opacity(0.4))
                 .frame(width: 9, height: 9)
-            Text(node.name).font(AppFont.medium(13)).lineLimit(1)
+            Text(node.name).font(isActive ? AppFont.semiBold(13) : AppFont.medium(13)).lineLimit(1)
             if isActive { Badge(text: "Aktif", color: Theme.accent) }
-            if isBest && model.status?.singBackend != true { Badge(text: "En düşük ms", color: Theme.accent) }
+            if isBest && !isActive { Badge(text: "En hızlı", color: .green) }
             Spacer()
-            if alive {
-                if node.delay != nil {
-                    Text("\(Int(delay)) ms")
-                        .font(AppFont.semiBold(12)).monospacedDigit()
-                        .frame(width: 75, alignment: .trailing)
+            Group {
+                if !alive {
+                    Text("Yanıt yok").font(AppFont.regular(12)).foregroundStyle(.secondary)
+                } else if let delay = node.delay {
+                    Text("\(Int(delay)) ms").font(AppFont.semiBold(13)).foregroundStyle(latencyTint(delay))
                         .help("Son başarılı VPN çıkış testinin süresi")
                 } else {
-                    Text("Ölçülmedi")
-                        .font(AppFont.medium(11)).foregroundStyle(.secondary)
-                        .frame(width: 75, alignment: .trailing)
+                    Text("Ölçülmedi").font(AppFont.medium(11)).foregroundStyle(.secondary)
                 }
-            } else {
-                Text("n/a").font(AppFont.regular(12)).foregroundStyle(.secondary)
-                    .frame(width: 75, alignment: .trailing)
             }
-            if isActive {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 48)
-                    .accessibilityLabel("Etkin")
-            } else if configured {
-                Button("Seç") { model.selectNode(node.tag) }
-                    .disabled(model.busy || model.reachable != true ||
-                              model.status?.selectionMode == "unavailable")
-                    .frame(width: 48)
-            } else {
-                Text("Profil gerekli")
-                    .font(AppFont.medium(11)).foregroundStyle(.secondary)
+            .monospacedDigit()
+            .frame(width: 80, alignment: .trailing)
+            Group {
+                if isActive {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Theme.accent)
+                        .accessibilityLabel("Etkin")
+                } else if configured {
+                    Button("Seç") { model.selectNode(node.tag) }
+                        .disabled(model.busy || model.reachable != true ||
+                                  model.status?.selectionMode == "unavailable")
+                } else {
+                    Text("Profil gerekli").font(AppFont.medium(10)).foregroundStyle(.secondary)
+                }
             }
+            .frame(width: 64, height: 34)
         }
-        .padding(.vertical, 9)
+        .padding(.vertical, 5).padding(.horizontal, 10)
+        .background(isActive ? Theme.accent.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var subscriptionCard: some View {
-        Card("Abonelik",
-             subtitle: "Bitiş tarihi biliniyorsa kaydet; süre dolunca normal internete geçer.",
+        Card("Abonelik bitiş tarihi",
+             subtitle: "Süre dolunca router normal internete geçer.",
              symbol: "calendar",
              accessory: {
                  if let days = daysRemaining {
@@ -1761,62 +1876,33 @@ private struct ContentView: View {
         }
     }
 
-    private var diagnosticsCard: some View {
-        Card {
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Button { model.loadLogs() } label: {
-                            Label("Günlükleri yenile", systemImage: "arrow.clockwise")
-                        }
-                        Spacer()
-                    }
-                    if model.logs.isEmpty {
-                        Text("Henüz günlük yüklenmedi.")
-                            .font(AppFont.regular(12)).foregroundStyle(.secondary)
-                    } else {
-                        ScrollView([.horizontal, .vertical]) {
-                            Text(model.logs)
-                                .font(.system(size: 11, design: .monospaced))
-                                .textSelection(.enabled)
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(height: 220)
-                        .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-                .padding(.top, 10)
-            } label: {
-                Label("Günlükler", systemImage: "doc.text.magnifyingglass")
-                    .font(AppFont.semiBold(14))
-            }
-        }
-    }
-
     // MARK: Tanı
 
     private var diagnosticsPage: some View {
         let reachable = model.reachable == true
         return VStack(alignment: .leading, spacing: 18) {
-            Card("Bağlantı denetimi", subtitle: "Router'ı başka bir yerde açtıktan sonra bu adımları kontrol et.",
+            Card("Bağlantı denetimi", subtitle: "Yukarıdan aşağı kontrol et; ilk kırmızı satır sorunun yeridir.",
                  symbol: "stethoscope") {
                 VStack(alignment: .leading, spacing: 12) {
                     HealthRow(state: reachable ? .good : (model.reachable == false ? .bad : .unknown),
-                              title: "Router erişimi",
+                              title: "1. Router erişimi",
                               detail: reachable ? "192.168.1.1 erişilebilir" : "Asus2.0 Wi-Fi veya LAN bağlantısını kontrol et")
                     Divider()
                     HealthRow(state: !reachable ? .unknown : (model.status?.wanUp == true ? .good : .bad),
-                              title: "WAN adresi",
+                              title: "2. WAN adresi",
                               detail: reachable ? (model.status?.wanIPv4 ?? "Ofis ağından IP alınmadı") : "Router'a bağlanınca ölçülecek")
                     Divider()
                     HealthRow(state: !reachable ? .unknown : (vpnRunning ? .good : .warn),
-                              title: "VPN servisi",
+                              title: "3. VPN servisi",
                               detail: reachable ? (vpnRunning ? "Dinleyiciler hazır" : "Başlatılıyor veya hata var") : "Bilinmiyor")
+                    Divider()
+                    HealthRow(state: !reachable || nodes.isEmpty ? .unknown : (aliveNodes.isEmpty ? .bad : .good),
+                              title: "4. Sunucular",
+                              detail: reachable && !nodes.isEmpty ? "\(aliveNodes.count) / \(nodes.count) çalışıyor" : "Bilinmiyor")
                     Divider()
                     HealthRow(state: model.exitIP != nil && reachable ? .good :
                                   (model.exitError != nil && reachable ? .warn : .unknown),
-                              title: "VPN çıkışı",
+                              title: "5. VPN çıkışı",
                               detail: reachable ? (model.exitIP ?? model.exitError ?? "Test bekleniyor") : "Bilinmiyor")
                 }
             }
@@ -1853,10 +1939,11 @@ private struct ContentView: View {
                             reader.scrollTo("report-top", anchor: .topLeading)
                         }
                     }
-                    .frame(height: 360)
+                    .frame(height: 320)
                     .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
+            backupsCard
             Card("Başka ofiste bağlantı", symbol: "cable.connector") {
                 Text("Ofis internet kablosunu router'ın WAN portuna tak. Mac'i Asus2.0 Wi-Fi ağına veya router'ın LAN portuna bağla. WAN DHCP ile IP alırsa VPN otomatik başlar; sorun olursa üstteki raporu kaydedip paylaş.")
                     .font(AppFont.regular(13))
@@ -1865,6 +1952,48 @@ private struct ContentView: View {
             }
         }
         .onAppear { model.loadLogs() }
+    }
+
+    private var backupsCard: some View {
+        Card("Günlük tanı yedekleri", subtitle: "Router her gün kaydeder · son 30 gün", symbol: "archivebox") {
+            HStack(spacing: 10) {
+                Picker("Gün", selection: $model.selectedBackupDate) {
+                    if model.backups.isEmpty {
+                        Text("Yedek yok").tag("")
+                    } else {
+                        ForEach(model.backups) { entry in
+                            Text(entry.date).tag(entry.date)
+                        }
+                    }
+                }
+                .frame(width: 190)
+                .disabled(model.backups.isEmpty || model.backupBusy)
+                Button("Göster") { model.openBackup() }
+                    .disabled(model.selectedBackupDate.isEmpty || model.backupBusy)
+                Button("Günlüğü kaydet") { model.openBackup(export: true) }
+                    .disabled(model.selectedBackupDate.isEmpty || model.backupBusy)
+                Spacer(minLength: 8)
+                if model.backupBusy { ProgressView().controlSize(.small) }
+                Button("Şimdi yedekle") { model.createBackup() }
+                    .disabled(model.backupBusy)
+            }
+            if !model.backupLog.isEmpty {
+                Text(model.backupLogDate)
+                    .font(AppFont.semiBold(12)).foregroundStyle(.secondary)
+                ScrollView([.horizontal, .vertical]) {
+                    Text(model.backupLog)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 200)
+                .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            }
+            Text("Alan azalınca en eski yedekler otomatik silinir.")
+                .font(AppFont.regular(11)).foregroundStyle(.secondary)
+        }
+        .onAppear { model.loadBackups() }
     }
 
     private func copyDiagnostics() {
@@ -1889,66 +2018,68 @@ private struct ContentView: View {
     // MARK: Router
 
     private var routerPage: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("İnternet modu").font(AppFont.bold(16))
-                HStack(alignment: .top, spacing: 12) {
-                    ModeCard(title: "VPN modu",
-                             symbol: "checkmark.shield.fill", tint: Theme.accent,
-                             selected: !isDirect && model.status != nil,
-                             disabled: model.busy || model.status == nil || !vpnRunning) {
-                        model.changeMode("vpn")
-                    }
-                    ModeCard(title: "Normal internet",
-                             symbol: "network", tint: .blue,
-                             selected: isDirect,
-                             disabled: model.busy || model.status == nil) {
-                        confirmDirect = true
-                    }
+        let status = model.status
+        return VStack(alignment: .leading, spacing: 18) {
+            sectionTitle("İnternet modu")
+            HStack(alignment: .top, spacing: 12) {
+                ModeCard(title: "VPN modu",
+                         symbol: "checkmark.shield.fill", tint: Theme.accent,
+                         selected: !isDirect && status != nil,
+                         disabled: model.busy || status == nil || !vpnRunning) {
+                    model.changeMode("vpn")
                 }
-                if !isDirect && model.status != nil && !vpnRunning {
-                    Label("VPN servisi çalışmıyor, bu yüzden VPN moduna şu an geçilemez.",
-                          systemImage: "info.circle")
-                        .font(AppFont.regular(12)).foregroundStyle(.secondary)
+                ModeCard(title: "Normal internet",
+                         symbol: "network", tint: .blue,
+                         selected: isDirect,
+                         disabled: model.busy || status == nil) {
+                    confirmDirect = true
                 }
             }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Trafik").font(AppFont.bold(16))
-                    Spacer()
-                    if let vpnBytes = model.status?.vpnBytes {
-                        Label("VPN \(bytes((vpnBytes.rx ?? 0) + (vpnBytes.tx ?? 0)))",
-                              systemImage: "shield.lefthalf.filled")
-                            .font(AppFont.medium(12)).foregroundStyle(.secondary)
-                    }
-                }
-                .help("Trafik sayaçları router yeniden başladığında sıfırlanır.")
-                LazyVGrid(columns: columns, spacing: 12) {
-                    StatCard(title: "Wi-Fi trafiği", value: bytes((model.status?.wifi.rx ?? 0) + (model.status?.wifi.tx ?? 0)),
-                             caption: "", symbol: "wifi")
-                    StatCard(title: "İnternet (WAN)", value: bytes((model.status?.wan.rx ?? 0) + (model.status?.wan.tx ?? 0)),
-                             caption: "", symbol: "network")
-                }
+            if !isDirect && status != nil && !vpnRunning {
+                Label("VPN servisi çalışmıyor, bu yüzden VPN moduna şu an geçilemez.",
+                      systemImage: "info.circle")
+                    .font(AppFont.regular(12)).foregroundStyle(.secondary)
             }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Sistem").font(AppFont.bold(16))
-                    Spacer()
-                    Label(uptimeText, systemImage: "clock")
-                        .font(AppFont.medium(12)).foregroundStyle(.secondary)
-                }
-                LazyVGrid(columns: columns, spacing: 12) {
-                    StatCard(title: "CPU", value: cpuText, caption: "", symbol: "cpu")
-                    StatCard(title: "RAM", value: ramText, caption: ramDetail, symbol: "memorychip")
-                }
+
+            sectionTitle("Sağlık")
+            LazyVGrid(columns: grid4, spacing: 12) {
+                StatCard(title: "İşlemci", value: cpuText, caption: "Anlık kullanım", symbol: "cpu",
+                         tint: (status?.cpuPercent ?? 0) >= 85 ? .orange : Theme.accent)
+                StatCard(title: "Bellek", value: ramText, caption: ramDetail, symbol: "memorychip",
+                         tint: (ramPercent ?? 0) >= 90 ? .orange : Theme.accent)
+                StatCard(title: "Açık kalma", value: status == nil ? "—" : uptimeText,
+                         caption: "Son yeniden başlatmadan beri", symbol: "clock")
+                StatCard(title: "İnternet (WAN)", value: status?.wanIPv4 ?? "—",
+                         caption: status == nil ? "" : (status?.wanUp == false ? "Bağlı değil" : "Bağlı"),
+                         symbol: "network", tint: status?.wanUp == false ? .red : Theme.accent)
             }
+
+            sectionTitle("Trafik", detail: "Router açıldığından beri · yeniden başlayınca sıfırlanır")
+            LazyVGrid(columns: grid3, spacing: 12) {
+                StatCard(title: "Wi-Fi", value: bytes((status?.wifi.rx ?? 0) + (status?.wifi.tx ?? 0)),
+                         caption: status == nil ? "" : "↓ \(bytes(status?.wifi.tx)) · ↑ \(bytes(status?.wifi.rx))",
+                         symbol: "wifi")
+                StatCard(title: "İnternet (WAN)", value: bytes((status?.wan.rx ?? 0) + (status?.wan.tx ?? 0)),
+                         caption: status == nil ? "" : "↓ \(bytes(status?.wan.rx)) · ↑ \(bytes(status?.wan.tx))",
+                         symbol: "network")
+                StatCard(title: "VPN tüneli",
+                         value: status?.vpnBytes.map { bytes(($0.rx ?? 0) + ($0.tx ?? 0)) } ?? "—",
+                         caption: status?.vpnBytes == nil ? "Bu arka uçta ölçülmüyor" : "",
+                         symbol: "shield.lefthalf.filled")
+            }
+
+            sectionTitle("Bakım")
             HStack(spacing: 12) {
                 Image(systemName: "wrench.and.screwdriver")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.accent)
                     .frame(width: 32, height: 32)
                     .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
-                Text("Router yardımcıları").font(AppFont.bold(15))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Router yardımcıları").font(AppFont.bold(15))
+                    Text("Betikleri ve zamanlayıcıları günceller; VPN profilini değiştirmez.")
+                        .font(AppFont.regular(11)).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button {
                     model.helperUpdate = .idle
@@ -1962,46 +2093,6 @@ private struct ContentView: View {
             .padding(16)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.stroke))
-
-            Card("Tanı yedekleri", subtitle: "Günlük · son 30 gün", symbol: "archivebox") {
-                HStack(spacing: 10) {
-                    Picker("Gün", selection: $model.selectedBackupDate) {
-                        if model.backups.isEmpty {
-                            Text("Yedek yok").tag("")
-                        } else {
-                            ForEach(model.backups) { entry in
-                                Text(entry.date).tag(entry.date)
-                            }
-                        }
-                    }
-                    .frame(width: 190)
-                    .disabled(model.backups.isEmpty || model.backupBusy)
-                    Button("Göster") { model.openBackup() }
-                        .disabled(model.selectedBackupDate.isEmpty || model.backupBusy)
-                    Button("Günlüğü kaydet") { model.openBackup(export: true) }
-                        .disabled(model.selectedBackupDate.isEmpty || model.backupBusy)
-                    Spacer(minLength: 8)
-                    if model.backupBusy { ProgressView().controlSize(.small) }
-                    Button("Şimdi yedekle") { model.createBackup() }
-                        .disabled(model.backupBusy)
-                }
-                if !model.backupLog.isEmpty {
-                    Text(model.backupLogDate)
-                        .font(AppFont.semiBold(12)).foregroundStyle(.secondary)
-                    ScrollView([.horizontal, .vertical]) {
-                        Text(model.backupLog)
-                            .font(.system(size: 11, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 200)
-                    .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                }
-                Text("Alan azalınca en eski yedekler otomatik silinir.")
-                    .font(AppFont.regular(11)).foregroundStyle(.secondary)
-            }
-            .onAppear { model.loadBackups() }
         }
     }
 
@@ -2131,36 +2222,24 @@ private struct ContentView: View {
         return "wifi"
     }
 
+    // Cihaz tablosunun sütun genişlikleri; başlık ve satırlar aynı değerleri kullanır.
+    private let ipColumn: CGFloat = 120
+    private let liveColumn: CGFloat = 90
+    private let todayColumn: CGFloat = 100
+    private let actionColumn: CGFloat = 150
+
     private var devicesPage: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Card("IP adresleri", subtitle: "VPN çıkışı ve router'ın cihazlara verdiği yerel IPv4 adresleri.",
-                 symbol: "network") {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("İnternette görünen VPN IPv4")
-                            .font(AppFont.regular(12)).foregroundStyle(.secondary)
-                        Text(vpnExitText)
-                            .font(AppFont.bold(model.exitIP == nil ? 15 : 20))
-                            .textSelection(.enabled)
-                        Text(vpnExitDetail)
-                            .font(AppFont.regular(11))
-                            .foregroundStyle(model.exitError == nil ? Color.secondary : Color.orange)
-                    }
-                    Spacer()
-                    if !isDirect {
-                        Button { model.test() } label: {
-                            Label("IP'yi yenile", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(model.exitChecking || !vpnRunning)
-                    }
-                }
-            }
-            LazyVGrid(columns: columns, spacing: 12) {
-                StatCard(title: "Bağlı cihaz", value: "\(model.status?.devices.count ?? 0)",
-                         caption: "", symbol: "laptopcomputer.and.iphone")
-                StatCard(title: "Bağlı Wi-Fi indirmesi · bugün",
+        let blockedCount = model.status?.blockedMACs.count ?? 0
+        return VStack(alignment: .leading, spacing: 18) {
+            LazyVGrid(columns: grid3, spacing: 12) {
+                StatCard(title: "Bağlı cihaz", value: model.status.map { "\($0.devices.count)" } ?? "—",
+                         caption: "Wi-Fi ve kablolu", symbol: "laptopcomputer.and.iphone")
+                StatCard(title: "Bugün indirilen",
                          value: model.status == nil ? "—" : bytes(connectedWifiDownloadToday),
-                         caption: "", symbol: "arrow.down.circle")
+                         caption: "Bağlı Wi-Fi cihazları", symbol: "arrow.down.circle")
+                StatCard(title: "İnterneti engelli", value: "\(blockedCount)",
+                         caption: blockedCount == 0 ? "Engelli cihaz yok" : "Çevrimdışı olanlar dahil",
+                         symbol: "hand.raised", tint: blockedCount == 0 ? Theme.accent : .red)
             }
             Card {
                 if sortedDevices.isEmpty && offlineBlockedMACs.isEmpty {
@@ -2171,6 +2250,16 @@ private struct ContentView: View {
                     .frame(maxWidth: .infinity).padding(.vertical, 22)
                 } else {
                     VStack(spacing: 0) {
+                        HStack(spacing: 14) {
+                            Text("CİHAZ").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("YEREL IP").frame(width: ipColumn, alignment: .leading)
+                            Text("ANLIK ↓").frame(width: liveColumn, alignment: .trailing)
+                            Text("BUGÜN ↓").frame(width: todayColumn, alignment: .trailing)
+                            Text("").frame(width: actionColumn)
+                        }
+                        .font(AppFont.semiBold(10)).foregroundStyle(.secondary)
+                        .padding(.bottom, 8)
+                        Divider()
                         ForEach(sortedDevices) { device in
                             deviceRow(device)
                             if device.id != sortedDevices.last?.id || !offlineBlockedMACs.isEmpty {
@@ -2193,41 +2282,34 @@ private struct ContentView: View {
         let live = model.deviceRates[device.mac]
         let maxToday = max(sortedDevices.compactMap(\.downloadToday).max() ?? 1, 1)
         let share = Double(device.downloadToday ?? 0) / Double(maxToday)
-        let localIP = device.ip.flatMap { $0.isEmpty ? nil : $0 } ?? "Henüz görünmüyor"
+        var link = isWifi ? "Wi-Fi" : "Kablolu"
+        if let mbps = device.wifiLinkMbps { link += " · \(Int(mbps.rounded())) Mbit/sn" }
+        if let dbm = device.wifiSignalDbm { link += " · \(dbm) dBm" }
         return HStack(spacing: 14) {
-            Image(systemName: deviceSymbol(device))
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 36, height: 36)
-                .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(device.name?.isEmpty == false ? device.name! : "Bilinmeyen cihaz")
-                        .font(AppFont.semiBold(13)).lineLimit(1)
-                    Badge(text: isWifi ? "Wi-Fi" : "Kablolu", color: isWifi ? Theme.accent : .secondary)
-                    if blocked { Badge(text: "Engelli", color: .red) }
-                }
-                Text("Yerel IPv4 · \(localIP)")
-                    .font(AppFont.medium(11))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .textSelection(.enabled)
-                if let link = device.wifiLinkMbps {
-                    Text("Wi-Fi bağlantısı · \(Int(link.rounded())) Mbit/sn" +
-                         (device.wifiSignalDbm.map { " · \($0) dBm" } ?? ""))
-                        .font(AppFont.regular(10))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+            HStack(spacing: 12) {
+                Image(systemName: deviceSymbol(device))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(blocked ? .red : Theme.accent)
+                    .frame(width: 34, height: 34)
+                    .background((blocked ? Color.red : Theme.accent).opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(device.name?.isEmpty == false ? device.name! : "Bilinmeyen cihaz")
+                            .font(AppFont.semiBold(13)).lineLimit(1)
+                        if blocked { Badge(text: "Engelli", color: .red) }
+                    }
+                    Text(link).font(AppFont.regular(11)).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
-            Spacer(minLength: 12)
-            if isWifi, let live, live > 50 * 1024 {
-                Badge(text: "Anlık ↓ " + rate(live), color: Theme.accent)
-            } else if isWifi {
-                Text("Anlık ↓ " + rate(live))
-                    .font(AppFont.regular(11))
-                    .foregroundStyle(.secondary)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(device.ip.flatMap { $0.isEmpty ? nil : $0 } ?? "—")
+                .font(AppFont.medium(12)).monospacedDigit()
+                .textSelection(.enabled)
+                .frame(width: ipColumn, alignment: .leading)
+            Text(isWifi ? rate(live) : "—")
+                .font(AppFont.medium(12)).monospacedDigit()
+                .foregroundStyle((live ?? 0) > 50 * 1024 ? Theme.accent : .secondary)
+                .frame(width: liveColumn, alignment: .trailing)
             VStack(alignment: .trailing, spacing: 5) {
                 Text(device.downloadToday.map { bytes($0) } ?? "Veri yok")
                     .font(AppFont.semiBold(13)).monospacedDigit()
@@ -2238,7 +2320,7 @@ private struct ContentView: View {
                 .frame(width: 90, height: 5)
                 .opacity(device.downloadToday == nil ? 0 : 1)
             }
-            .frame(width: 100, alignment: .trailing)
+            .frame(width: todayColumn, alignment: .trailing)
             Button {
                 model.setDeviceBlocked(device.mac, blocked: !blocked)
             } label: {
@@ -2248,23 +2330,29 @@ private struct ContentView: View {
             .buttonStyle(AppActionButtonStyle(tint: blocked ? Theme.accent : .red,
                                               destructive: !blocked))
             .disabled(model.busy || model.reachable != true)
+            .frame(width: actionColumn, alignment: .trailing)
         }
         .padding(.vertical, 10)
     }
 
     private func offlineBlockedRow(_ mac: String) -> some View {
         HStack(spacing: 14) {
-            Image(systemName: "wifi.slash")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.red)
-                .frame(width: 36, height: 36)
-                .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-            Text(mac).font(AppFont.semiBold(13))
-            Badge(text: "Engelli · çevrimdışı", color: .red)
-            Spacer()
+            HStack(spacing: 12) {
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .frame(width: 34, height: 34)
+                    .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(mac).font(AppFont.semiBold(13)).monospacedDigit()
+                    Text("Engelli · şu an bağlı değil").font(AppFont.regular(11)).foregroundStyle(.red)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button("Engeli kaldır") { model.setDeviceBlocked(mac, blocked: false) }
                 .buttonStyle(AppActionButtonStyle())
                 .disabled(model.busy || model.reachable != true)
+                .frame(width: actionColumn, alignment: .trailing)
         }
         .padding(.vertical, 10)
     }
@@ -2278,8 +2366,8 @@ private struct ContentView: View {
 
     private var uptimeText: String {
         let seconds = Int(model.status?.uptimeSeconds ?? 0)
-        if seconds >= 86400 { return "\(seconds / 86400) gün" }
-        return seconds >= 3600 ? "\(seconds / 3600) saat" : "\(max(1, seconds / 60)) dk"
+        if seconds >= 86400 { return "\(seconds / 86400) gün \(seconds % 86400 / 3600) sa" }
+        return seconds >= 3600 ? "\(seconds / 3600) sa \(seconds % 3600 / 60) dk" : "\(max(1, seconds / 60)) dk"
     }
 
     private var cpuText: String {
@@ -2287,11 +2375,13 @@ private struct ContentView: View {
         return "\(Int(value.rounded()))%"
     }
 
-    private var ramText: String {
+    private var ramPercent: Int? {
         guard let used = model.status?.memoryUsedBytes,
-              let total = model.status?.memoryTotalBytes, total > 0 else { return "—" }
-        return "\(Int((Double(used) * 100 / Double(total)).rounded()))%"
+              let total = model.status?.memoryTotalBytes, total > 0 else { return nil }
+        return Int((Double(used) * 100 / Double(total)).rounded())
     }
+
+    private var ramText: String { ramPercent.map { "\($0)%" } ?? "—" }
 
     private var ramDetail: String {
         guard let used = model.status?.memoryUsedBytes,

@@ -40,7 +40,7 @@ healthy() {
     measured_ms=$(printf '%s' "$result" | awk -F '\t' 'NF == 2 { print $2 }')
     case "$measured_ms" in ''|*[!0-9]*) return 1 ;; esac
     measured_tag=${1:-$(cat "$BASE/active-outbound" 2>/dev/null || true)}
-    case "$measured_tag" in hy2-[a-z0-9-]*|ss-[a-z0-9-]*) ;; *) return 1 ;; esac
+    case "$measured_tag" in auto|hy2-[a-z0-9-]*|ss-[a-z0-9-]*) ;; *) return 1 ;; esac
     mkdir -p /tmp/happvpn
     grep -v "^${measured_tag}$(printf '\t')" /tmp/happvpn/hy2-latency.tsv 2>/dev/null > /tmp/happvpn/hy2-latency.tsv.new || true
     printf '%s\t%s\t%s\n' "$measured_tag" "$measured_ms" "$(date +%s)" >> /tmp/happvpn/hy2-latency.tsv.new
@@ -81,13 +81,18 @@ failures=$(cat "$FAILURES" 2>/dev/null || echo 0)
 case "$failures" in ''|*[!0-9]*) failures=0 ;; esac
 failures=$((failures + 1))
 printf '%s\n' "$failures" > "$FAILURES"
-[ "$failures" -ge 3 ] || exit 0
+current=$(cat "$BASE/active-outbound" 2>/dev/null || true)
+# The urltest group moves off a dead server itself (1 min checks); give it 3 minutes first.
+threshold=2
+[ "$current" = auto ] && threshold=3
+[ "$failures" -ge "$threshold" ] || exit 0
 rm -f "$FAILURES"
 
-current=$(cat "$BASE/active-outbound" 2>/dev/null || true)
 priority=$(cat "$BASE/hy2-priority" 2>/dev/null || printf '%s\n' hy2-hey-0 hy2-hey-1)
+# On a single server, try the whole group first; if the group itself failed, go one by one.
+[ -s "$BASE/hy2-profiles/auto.json" ] && priority="auto $priority"
 for next in $priority; do
-    case "$next" in hy2-[a-z0-9-]*|ss-[a-z0-9-]*) ;; *) continue ;; esac
+    case "$next" in auto|hy2-[a-z0-9-]*|ss-[a-z0-9-]*) ;; *) continue ;; esac
     [ "$next" = "$current" ] && continue
     profile="$BASE/hy2-profiles/$next.json"
     [ -s "$profile" ] || continue

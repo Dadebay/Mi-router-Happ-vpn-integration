@@ -10,7 +10,8 @@ swift build -c release
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Fonts" "$APP/Contents/Resources/RouterScripts"
 cp .build/release/HappRouter "$APP/Contents/MacOS/HappRouter"
 cp Scripts/routerctl.py "$APP/Contents/Resources/routerctl.py"
-for name in mode.sh expiry-check.sh probe-nodes.lua usage-sample.lua dns-relay.lua node-helper.lua switch-node.sh diagnostic-backup.sh router-event.sh happ-ss.init happ-ss.nft happ-sing.init happ-sing-failover.sh happ-sing-delayed-start.sh; do
+cp Scripts/crypt5-keys.json "$APP/Contents/Resources/crypt5-keys.json"
+for name in mode.sh expiry-check.sh probe-nodes.lua usage-sample.lua dns-relay.lua node-helper.lua switch-node.sh diagnostic-backup.sh router-event.sh happ-ss.init happ-ss.nft happ-sing.init happ-sing-failover.sh happ-sing-delayed-start.sh happ-wan-hotplug.sh; do
   cp "Scripts/$name" "$APP/Contents/Resources/RouterScripts/$name"
 done
 rm -f "$APP/Contents/Resources/Fonts/QurovaDEMO-Medium.otf"

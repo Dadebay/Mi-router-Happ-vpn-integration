@@ -41,7 +41,7 @@ while [ "$attempt" -lt 90 ]; do
         /etc/happvpn/router-event.sh vpn-probe-failed
         # Three failed boot probes already establish a failed active exit.
         # Let the shared failover script try saved alternatives immediately.
-        printf '2\n' > /tmp/happ-sing-failures
+        printf '1\n' > /tmp/happ-sing-failures
         /etc/happvpn/happ-sing-failover.sh || true
         exit 1
     fi
