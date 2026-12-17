@@ -24,6 +24,19 @@ final class SubscriptionParser {
     }
 
     private static final int MAX_BYTES = 512 * 1024;
+
+    // Happ-style providers bind a subscription to this id; same value is shown in the app.
+    static String hwid(android.content.Context context) throws Exception {
+        String id = android.provider.Settings.Secure.getString(context.getContentResolver(),
+                android.provider.Settings.Secure.ANDROID_ID);
+        byte[] hash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(("happrouter:" + id).getBytes(StandardCharsets.UTF_8));
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < 8; i++) out.append(String.format(java.util.Locale.ROOT, "%02x", hash[i]));
+        return out.toString();
+    }
+
+    static volatile String deviceHwid = "";
     private static final Set<String> METHODS = new HashSet<>(Arrays.asList(
             "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
             "xchacha20-ietf-poly1305", "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
@@ -85,7 +98,11 @@ final class SubscriptionParser {
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setConnectTimeout(15000);
         connection.setReadTimeout(20000);
-        connection.setRequestProperty("User-Agent", "HappRouter/1.0");
+        connection.setRequestProperty("User-Agent", "Happ/4.8.0");
+        connection.setRequestProperty("x-hwid", deviceHwid);
+        connection.setRequestProperty("x-device-os", "Android");
+        connection.setRequestProperty("x-ver-os", android.os.Build.VERSION.RELEASE);
+        connection.setRequestProperty("x-device-model", android.os.Build.MODEL);
         try {
             if (connection.getResponseCode() != 200) throw new Exception("Abonelik yanıt vermedi.");
             if (!"https".equalsIgnoreCase(connection.getURL().getProtocol()))

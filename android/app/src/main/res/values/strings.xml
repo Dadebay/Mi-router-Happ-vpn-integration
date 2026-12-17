@@ -158,4 +158,7 @@
     <string name="report_body">Diagnostic TXT file attached. Please review it before sending.</string>
     <string name="report_chooser">Send error report</string>
     <string name="report_open_failed">Could not open email app or create report.</string>
+    <string name="hwid_label">HWID: %1$s</string>
+    <string name="hwid_hint">Give this ID to your VPN provider to activate the router.</string>
+    <string name="hwid_copied">HWID copied.</string>
 </resources>

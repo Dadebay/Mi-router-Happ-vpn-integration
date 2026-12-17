@@ -102,6 +102,8 @@ public final class MainActivity extends AppLanguage.Screen {
         identity = new DeviceIdentity(this);
         secrets = new SecretPrefs(this);
         gateway = new RouterGateway(this, identity);
+        try { SubscriptionParser.deviceHwid = SubscriptionParser.hwid(this); }
+        catch (Exception ignored) { /* SHA-256 always exists; empty id only if that breaks. */ }
         buildScreen();
         firstInput.setText(secrets.read("first"));
         secondInput.setText(secrets.read("second"));
@@ -280,6 +282,16 @@ public final class MainActivity extends AppLanguage.Screen {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         visibilitySpace.topMargin = dp(8);
         profile.addView(visibility, visibilitySpace);
+        TextView hwidText = text(getString(R.string.hwid_label, SubscriptionParser.deviceHwid),
+                13, DARK, Typeface.BOLD);
+        hwidText.setPadding(0, dp(14), 0, 0);
+        profile.addView(hwidText);
+        profile.addView(text(getString(R.string.hwid_hint), 12, MUTED, Typeface.NORMAL));
+        profile.addView(button(getString(R.string.copy), false, () -> {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(ClipData.newPlainText("HWID", SubscriptionParser.deviceHwid));
+            showMessage(getString(R.string.hwid_copied), SUCCESS);
+        }));
         fetchButton = button(getString(R.string.fetch_servers), true, this::fetchProfiles);
         LinearLayout.LayoutParams fetchSpace = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);

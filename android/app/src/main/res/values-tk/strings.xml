@@ -158,4 +158,7 @@
     <string name="report_body">Diagnostika TXT faýly goşuldy. Ibermezden öň ony barlaň.</string>
     <string name="report_chooser">Hata hasabatyny iber</string>
     <string name="report_open_failed">E-poçtany açyp ýa-da hasabaty döredip bolmady.</string>
+    <string name="hwid_label">HWID: %1$s</string>
+    <string name="hwid_hint">Routeri işjeňleşdirmek üçin bu ID-ni VPN üpjün edijisine beriň.</string>
+    <string name="hwid_copied">HWID göçürildi.</string>
 </resources>

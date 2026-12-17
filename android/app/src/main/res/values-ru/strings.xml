@@ -158,4 +158,7 @@
     <string name="report_body">Диагностический TXT-файл прикреплён. Проверьте его перед отправкой.</string>
     <string name="report_chooser">Отправить отчёт об ошибках</string>
     <string name="report_open_failed">Не удалось открыть почту или создать отчёт.</string>
+    <string name="hwid_label">HWID: %1$s</string>
+    <string name="hwid_hint">Передайте этот ID поставщику VPN для активации роутера.</string>
+    <string name="hwid_copied">HWID скопирован.</string>
 </resources>
