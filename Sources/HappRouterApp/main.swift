@@ -1132,7 +1132,7 @@ private struct ContentView: View {
                     .background(Theme.accent.gradient, in: RoundedRectangle(cornerRadius: 11))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("HappRouter").font(AppFont.bold(15))
-                    Text("Mi Router 4C · Sürüm 1.4")
+                    Text("Mi Router 4C · Sürüm 1.5")
                         .font(AppFont.regular(11)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
