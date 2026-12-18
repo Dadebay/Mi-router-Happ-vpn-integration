@@ -7,6 +7,9 @@ LOCK=/tmp/happ-sing-failover.lock
 FAILURES=/tmp/happ-sing-failures
 STATE=/tmp/happ-sing-state
 
+# routerctl.py is testing or switching servers: a restart from here would break its tests.
+[ -z "$(find /tmp/happ-busy -mmin -4 2>/dev/null)" ] || exit 0
+
 # router-event.sh keeps $STATE and drops repeats, so every caller shares one state.
 record_state() {
     "$BASE/router-event.sh" "$1" "${2:-}"
@@ -76,6 +79,11 @@ fi
 if healthy; then rm -f "$FAILURES"; record_state vpn-recovered; exit 0; fi
 sleep 5
 if healthy; then rm -f "$FAILURES"; record_state vpn-recovered; exit 0; fi
+# The line itself is down: every server would fail, and trying them all costs ~12 min of restarts.
+if ! /usr/bin/lua5.3 "$BASE/node-helper.lua" line 2>/dev/null; then
+    record_state line-down
+    exit 0
+fi
 record_state vpn-probe-failed
 
 failures=$(cat "$FAILURES" 2>/dev/null || echo 0)
@@ -97,6 +105,7 @@ for next in $priority; do
     [ "$next" = "$current" ] && continue
     profile="$BASE/hy2-profiles/$next.json"
     [ -s "$profile" ] || continue
+    /usr/bin/lua5.3 "$BASE/node-helper.lua" line 2>/dev/null || break
     cp "$profile" "$BASE/sing-box.json.new"
     chmod 600 "$BASE/sing-box.json.new"
     mv "$BASE/sing-box.json.new" "$BASE/sing-box.json"

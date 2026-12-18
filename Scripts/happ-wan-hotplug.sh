@@ -2,6 +2,7 @@
 # Installed as /etc/hotplug.d/iface/95-happvpn. When WAN comes up (cable re-plugged or a
 # different modem), check the VPN at once and fail over without waiting for cron.
 [ "$ACTION" = ifup ] && [ "$INTERFACE" = wan ] || exit 0
+/etc/happvpn/lan-conflict.sh >/dev/null 2>&1 &
 [ "$(cat /etc/happvpn/mode 2>/dev/null)" = vpn ] || exit 0
 [ -s /etc/happvpn/sing-box.json ] || exit 0
 (

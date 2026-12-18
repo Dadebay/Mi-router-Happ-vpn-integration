@@ -205,6 +205,37 @@ class Hysteria2Tests(unittest.TestCase):
                              for command, _ in calls))
 
 
+class SteadyGroupTests(unittest.TestCase):
+    def test_fast_server_that_drops_connections_stays_out_of_the_auto_group(self):
+        tags = ['flaky'] + [f's{i}' for i in range(8)]
+        with patch.object(routerctl, '_side_run',
+                          side_effect=lambda config, *_: '' if config == 'flaky' else 'steady') as run:
+            group, ranking = routerctl._steady_first(tags, {tag: tag for tag in tags})
+        self.assertEqual(group, tags[1:1 + routerctl.AUTO_GROUP_SIZE])
+        self.assertEqual(ranking, tags[1:] + ['flaky'])
+        self.assertEqual(run.call_count, 1 + routerctl.AUTO_GROUP_SIZE)
+
+    def test_all_servers_drop_connections_keeps_the_fastest(self):
+        with patch.object(routerctl, '_side_run', return_value=''):
+            self.assertEqual(routerctl._steady_first(['a', 'b'], {'a': 1, 'b': 2}),
+                             (['a', 'b'], ['a', 'b']))
+
+
+class LineDropTests(unittest.TestCase):
+    def run_side(self, answers, line):
+        config = {'route': {'final': 'a'}, 'outbounds': [{'tag': 'a'}], 'inbounds': []}
+        with patch.object(routerctl, 'ssh', side_effect=answers) as ssh, \
+             patch.object(routerctl, '_line_up', side_effect=line):
+            return routerctl._side_run(config, 'check-ms', 15), ssh.call_count
+
+    def test_server_is_tried_again_after_a_line_drop(self):
+        self.assertEqual(self.run_side([b'', b'203.0.113.1\t42\n'], [False, True]),
+                         ('203.0.113.1\t42', 2))
+
+    def test_dead_server_on_a_working_line_is_tried_once(self):
+        self.assertEqual(self.run_side([b''], [True]), ('', 1))
+
+
 class BackupSubscriptionTests(unittest.TestCase):
     @staticmethod
     def profile(tag, server, kind='hysteria2', **extra):

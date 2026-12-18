@@ -2,7 +2,7 @@
 # Small, credential-free event history that survives a power cycle.
 event=${1:-unknown}
 case "$event" in
-    boot|profile-missing|wan-wait|wan-down|wan-ready|vpn-start|vpn-start-failed|vpn-ready|vpn-start-timeout|vpn-unavailable|vpn-recovered|vpn-probe-failed|vpn-switched|vpn-all-failed) ;;
+    boot|profile-missing|wan-wait|wan-down|wan-ready|vpn-start|vpn-start-failed|vpn-ready|vpn-start-timeout|vpn-unavailable|vpn-recovered|vpn-probe-failed|vpn-switched|vpn-all-failed|lan-moved|line-down) ;;
     *) exit 2 ;;
 esac
 # Shared with happ-sing-failover.sh: drop a repeat of the last event (e.g. wan-ready from

@@ -8,7 +8,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'Scripts' / 'probe-latency.sh'
 
 
 class ProbeLatencyTests(unittest.TestCase):
-    def scan(self, answering, during=''):
+    def scan(self, answering, during='', line='up'):
         """Run one scan over servers hy2-a (:11100) and hy2-b (:11101), both measured before."""
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -21,7 +21,7 @@ class ProbeLatencyTests(unittest.TestCase):
             out = root / 'tmp/happvpn/hy2-latency.tsv'
             out.write_text('hy2-a\t500\t100\nhy2-b\t600\t100\nauto\t700\t100\nscan\t100\n')
             stubs = {'netstat': 'echo "tcp 0 0 127.0.0.1:11100 x"; echo "tcp 0 0 127.0.0.1:11101 x"',
-                     'lua': f'{during.format(out=out)}\ncase " {answering} " in *" $3 "*) printf "203.0.113.1\\t42\\n";; *) exit 1;; esac'}
+                     'lua': f'{during.format(out=out)}\n[ "$2" = line ] && {{ [ {line} = up ]; exit; }}\ncase " {answering} " in *" $3 "*) printf "203.0.113.1\\t42\\n";; *) exit 1;; esac'}
             for name, body in stubs.items():
                 (root / 'bin' / name).write_text(f'#!/bin/sh\n{body}\n')
                 (root / 'bin' / name).chmod(0o755)
@@ -40,9 +40,10 @@ class ProbeLatencyTests(unittest.TestCase):
         self.assertEqual(rows['auto'], ['700', '100'])
 
     def test_line_drop_does_not_empty_the_list(self):
-        rows = self.scan('')
-        self.assertEqual(rows['hy2-a'], ['500', '100'])
-        self.assertEqual(rows['hy2-b'], ['600', '100'])
+        rows = self.scan('', line='down')
+        # last scan was at 100, so their age stands still: they moved along with the scan time
+        self.assertEqual(rows['hy2-a'], ['500', rows['scan'][0]])
+        self.assertEqual(rows['hy2-b'], ['600', rows['scan'][0]])
         self.assertNotEqual(rows['scan'], ['100'])
 
     def test_failover_check_during_a_scan_does_not_wipe_results(self):

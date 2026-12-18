@@ -10,8 +10,9 @@ NEW=$OUT.scan
 LOCK=/tmp/happ-probe-latency.lock
 
 [ "$(cat "$BASE/mode" 2>/dev/null || true)" = vpn ] || exit 0
+[ -z "$(find /tmp/happ-busy -mmin -4 2>/dev/null)" ] || exit 0
 mkdir "$LOCK" 2>/dev/null || exit 0
-trap 'rm -rf "$LOCK" "$NEW" /tmp/happ-latency.out /tmp/happ-latency.measured' EXIT HUP INT TERM
+trap 'rm -rf "$LOCK" "$NEW" /tmp/happ-latency.out /tmp/happ-latency.measured /tmp/happ-latency.line-down' EXIT HUP INT TERM
 mkdir -p /tmp/happvpn
 
 now=$(date +%s)
@@ -28,7 +29,11 @@ tr '{' '\n' < "$BASE/sing-box.json" |
         while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 12 ]; do sleep 1; i=$((i + 1)); done
         kill "$pid" 2>/dev/null
         ms=$(awk -F '\t' 'NF == 2 { print $2 }' /tmp/happ-latency.out)
-        case "$ms" in ''|*[!0-9]*) continue ;; esac
+        case "$ms" in ''|*[!0-9]*)
+            # No answer because the line itself is down: stop, the servers are not to blame.
+            /usr/bin/lua5.3 "$BASE/node-helper.lua" line 2>/dev/null || { : > /tmp/happ-latency.line-down; break; }
+            continue ;;
+        esac
         printf '%s\n' "$tag" >> /tmp/happ-latency.measured
         printf '%s\t%s\t%s\n' "$tag" "$ms" "$now" >> "$NEW"
     done
@@ -37,7 +42,12 @@ tr '{' '\n' < "$BASE/sing-box.json" |
 grep -q 'tag":"probe:' "$BASE/sing-box.json" 2>/dev/null || exit 0
 # Keep the last good time of a server that failed this scan: one short line drop must not empty
 # the app's list. routerctl.py status ignores entries older than 30 min, so a dead one still goes.
+# A scan cut off by a line drop says nothing about the others: their age stands still (age > 0).
+age=0
+last=$(awk -F '\t' '$1 == "scan" { print $2 }' "$OUT" 2>/dev/null)
+if [ -e /tmp/happ-latency.line-down ]; then age=$((now - ${last:-$now})); fi
 # FILENAME, not NR == FNR: that breaks when the first file is empty (nothing answered).
-awk -F '\t' 'FILENAME == ARGV[1] { measured[$1] = 1; next } !($1 in measured) && $1 != "scan"' /tmp/happ-latency.measured "$OUT" 2>/dev/null >> "$NEW"
-printf 'scan\t%s\n' "$now" >> "$NEW"
+awk -F '\t' -v OFS='\t' -v age="$age" 'FILENAME == ARGV[1] { measured[$1] = 1; next } !($1 in measured) && $1 != "scan" { $3 += age; print }' /tmp/happ-latency.measured "$OUT" 2>/dev/null >> "$NEW"
+# After a boot, "scan" appears only once a whole scan ran; until then the app shows the saved list.
+if [ ! -e /tmp/happ-latency.line-down ] || [ -n "$last" ]; then printf 'scan\t%s\n' "$now" >> "$NEW"; fi
 mv "$NEW" "$OUT"

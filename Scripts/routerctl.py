@@ -27,7 +27,21 @@ import uuid
 from pathlib import Path
 
 HOME = Path.home() / '.happ-router'
-HOST = '192.168.1.1'
+MOVED_HOST = '10.77.77.1'  # lan-conflict.sh moves the router here when the modem uses 192.168.1.x
+
+
+def _router_host():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect((MOVED_HOST, 22))  # UDP: only picks the local address, sends nothing
+            if probe.getsockname()[0].startswith('10.77.77.'):
+                return MOVED_HOST
+        except OSError:
+            pass
+    return '192.168.1.1'
+
+
+HOST = _router_host()
 SSH_KEY = HOME / 'router_rsa'
 KNOWN_HOSTS = HOME / 'known_hosts'
 ROUTER_SCRIPTS = ('mode.sh', 'expiry-check.sh', 'probe-nodes.lua', 'usage-sample.lua',
@@ -68,7 +82,8 @@ def ssh(command, stdin=None, timeout=60):
     setup()
     args = ['/usr/bin/ssh', '-i', str(SSH_KEY), '-o', 'BatchMode=yes',
             '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=yes',
-            '-o', f'UserKnownHostsFile={KNOWN_HOSTS}', f'root@{HOST}', command]
+            '-o', f'UserKnownHostsFile={KNOWN_HOSTS}', '-o', 'HostKeyAlias=192.168.1.1',
+            f'root@{HOST}', command]
     result = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout)
     if result.returncode:
         message = result.stderr.decode('utf-8', 'replace').strip()
@@ -98,7 +113,7 @@ def install_sing_helpers():
     scripts = ('router-event.sh', 'mode.sh', 'dns-relay.lua', 'node-helper.lua',
                'happ-sing-failover.sh', 'happ-sing-delayed-start.sh',
                'expiry-check.sh', 'usage-sample.lua', 'diagnostic-backup.sh',
-               'probe-latency.sh')
+               'probe-latency.sh', 'lan-conflict.sh')
     for name in scripts:
         content = (source / name).read_bytes()
         ssh(f'umask 077; cat > /etc/happvpn/{name} && chmod 700 /etc/happvpn/{name}',
@@ -215,7 +230,7 @@ printf '\n__RECENT__\n'; logread 2>/dev/null | grep -E 'happvpn|happ-sing|sing-b
                   f'SSH: {exc}\n'
                   f'Mac yönlendirmesi:\n{route_info or "Bilinmiyor"}\n\n'
                   'Mac bilgisayarını HappVPN Wi-Fi ağına veya router LAN portuna bağlayın. '
-                  'Router açıldıktan sonra 192.168.1.1 adresini tekrar deneyin. '
+                  f'Router açıldıktan sonra {HOST} adresini tekrar deneyin. '
                   'Router erişilemiyorsa içindeki olay kaydı okunamaz; bu rapor bağlantı hatasını saklar.')
         emit({'ok': True, 'logs': _redact_report(output), 'routerReachable': False})
         return
@@ -1009,32 +1024,70 @@ def _hy2_candidates(profiles, selected_tag, current_tag, priority_tags=()):
     return [by_tag[tag] for tag in preferred]
 
 
-def _hy2_side_probe(config):
-    """Measure a profile in a second sing-box on :11090, so the live VPN is never restarted."""
+def _side_run(config, check, limit, port=None):
+    """Run a node-helper.lua check; the live VPN is never restarted. `port` is the server's own probe
+    port in the live sing-box; without one a second sing-box serves :11090 (slow: 58 MB router)."""
     final = config['route']['final']
     own = [outbound for outbound in config['outbounds'] if outbound['tag'] == final]
     probe = dict(config, inbounds=[{'type': 'socks', 'tag': 'probe-in',
                                     'listen': '127.0.0.1', 'listen_port': 11090}],
                  outbounds=own or config['outbounds'], route={'final': final})
-    result = ssh('umask 077; cat > /tmp/happ-probe.json; '
-                 '/usr/bin/sing-box run -c /tmp/happ-probe.json >/dev/null 2>&1 & pid=$!; '
-                 'i=0; while [ "$i" -lt 45 ] && ! netstat -lnt 2>/dev/null | grep -q ":11090 "; do '
-                 'sleep 2; i=$((i + 1)); done; '
-                 # cap a dead server at 15 s (no `timeout` in this busybox); else ~1 min per dead server
-                 '/usr/bin/lua5.3 /etc/happvpn/node-helper.lua check-ms 11090 >/tmp/happ-probe.out 2>/dev/null & '
-                 'l=$!; i=0; while kill -0 "$l" 2>/dev/null && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done; '
-                 'kill "$l" 2>/dev/null; cat /tmp/happ-probe.out; rm -f /tmp/happ-probe.out; '
-                 # this sing-box can ignore SIGTERM for a while; do not let `wait` hang on it
-                 'kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; '
-                 'rm -f /tmp/happ-probe.json',
-                 stdin=json.dumps(probe).encode(), timeout=150).decode('ascii', 'replace').strip().split('\t')
+    start = ('/usr/bin/sing-box run -c /tmp/happ-probe.json >/dev/null 2>&1 & pid=$!; '
+             'i=0; while [ "$i" -lt 45 ] && ! netstat -lnt 2>/dev/null | grep -q ":11090 "; do '
+             'sleep 2; i=$((i + 1)); done; ')
+    # this sing-box can ignore SIGTERM for a while; do not let `wait` hang on it
+    stop = ('; kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; '
+            'rm -f /tmp/happ-probe.json')
+    # happ-busy: the router's own minute check must not restart the VPN in the middle of a test
+    command = ('umask 077; touch /tmp/happ-busy; cat > /tmp/happ-probe.json; '
+               + ('' if port else start) +
+               # cap a dead server (no `timeout` in this busybox); else ~1 min per dead server
+               f'/usr/bin/lua5.3 /etc/happvpn/node-helper.lua {check} {port or 11090} >/tmp/happ-probe.out 2>/dev/null & '
+               f'l=$!; i=0; while kill -0 "$l" 2>/dev/null && [ "$i" -lt {limit} ]; do sleep 1; i=$((i + 1)); done; '
+               'kill "$l" 2>/dev/null; cat /tmp/happ-probe.out; rm -f /tmp/happ-probe.out'
+               + ('; rm -f /tmp/happ-probe.json' if port else stop))
+    result = ''
+    for _ in range(2):
+        result = ssh(command, stdin=json.dumps(probe).encode(),
+                     timeout=135 + limit).decode('ascii', 'replace').strip()
+        # No answer while the internet line itself is down says nothing about the server: try again.
+        if result or _line_up():
+            break
+        _line_up(wait=True)
+    return result
+
+
+def _line_up(wait=False):
+    return ssh(f'i=0; while [ "$i" -lt {20 if wait else 1} ]; do '
+               '/usr/bin/lua5.3 /etc/happvpn/node-helper.lua line 2>/dev/null && { echo up; break; }; '
+               'touch /tmp/happ-busy; i=$((i + 1)); done', timeout=180).strip() == b'up'
+
+
+def _hy2_side_probe(config, port=None):
+    result = _side_run(config, 'check-ms', 15, port).split('\t')
     if len(result) != 2 or not result[1].isdigit() or not 0 <= int(result[1]) <= 60000:
         raise RuntimeError('Sunucu VPN çıkışı vermedi.')
     return validated_exit_ip(result[0], version=4), int(result[1])
 
 
+def _steady_first(tags, configs, ports={}):
+    """Split tags (fastest first) for the auto group: (group, ranking). Speed alone picked servers
+    that close a fifth of all connections, so only servers passing the steady check get in."""
+    steady, flaky = [], []
+    for tag in tags:
+        if len(steady) == AUTO_GROUP_SIZE:
+            break
+        try:
+            passed = _side_run(configs[tag], 'steady', 60, ports.get(tag)) == 'steady'
+        except Exception:
+            passed = False
+        (steady if passed else flaky).append(tag)
+    ranking = [tag for tag in tags if tag not in flaky] + flaky
+    return steady or tags[:AUTO_GROUP_SIZE], ranking
+
+
 def _hy2_switch(profile_path, measure=False):
-    ssh(f'cp {profile_path} /etc/happvpn/sing-box.json.new && '
+    ssh(f'touch /tmp/happ-busy; cp {profile_path} /etc/happvpn/sing-box.json.new && '
         'chmod 600 /etc/happvpn/sing-box.json.new && '
         'mv /etc/happvpn/sing-box.json.new /etc/happvpn/sing-box.json && '
         '/etc/init.d/happ-sing restart', timeout=30)
@@ -1109,13 +1162,15 @@ def install_hy2_profile(source, expires_at, selected_tag=None):
                 continue
             measured.append((delay, node))
         measured.sort(key=lambda item: item[0])
-        verified = [node['tag'] for _, node in measured]
-        active_tag = None
+        config_by_tag = {node['tag']: config for node, config in profiles}
+        group = verified = [node['tag'] for _, node in measured]
         if not selected_tag and len(measured) >= 2:
-            config_by_tag = {node['tag']: config for node, config in profiles}
+            group, verified = _steady_first(verified, config_by_tag)
+            measured.sort(key=lambda item: verified.index(item[1]['tag']))
+        active_tag = None
+        if not selected_tag and len(group) >= 2:
             auto = _with_probe_ports(
-                _sing_auto_config([config_by_tag[node['tag']]['outbounds'][0]
-                                   for _, node in measured[:AUTO_GROUP_SIZE]]), all_servers)
+                _sing_auto_config([config_by_tag[tag]['outbounds'][0] for tag in group]), all_servers)
             ssh('umask 077; cat > /etc/happvpn/hy2-profiles.stage/auto.json',
                 stdin=json.dumps(auto, separators=(',', ':')).encode(), timeout=20)
             try:
@@ -1735,18 +1790,21 @@ def _select_best_sing():
     if not tags:
         raise ValueError('Router üzerinde sunucu profili yok.')
     previous = ssh('cat /etc/happvpn/sing-box.json')
+    ports = {inbound['tag'][len('probe:'):]: inbound['listen_port']
+             for inbound in json.loads(previous)['inbounds'] if inbound['tag'].startswith('probe:')}
     results = []
     try:
         configs = {}
         for tag in tags:
             try:
                 configs[tag] = json.loads(ssh(f'cat /etc/happvpn/hy2-profiles/{tag}.json', timeout=20))
-                results.append((_hy2_side_probe(configs[tag])[1], tag))
+                results.append((_hy2_side_probe(configs[tag], ports.get(tag))[1], tag))
             except Exception:
                 continue
         results.sort()
         if not results:
-            raise RuntimeError('Çalışan sunucu bulunamadı; önceki profil korundu.')
+            raise RuntimeError('Çalışan sunucu bulunamadı; önceki profil korundu.' if _line_up() else
+                               'İnternet hattı kesik, sunucular denenemedi; önceki profil korundu.')
         all_servers = [config['outbounds'][0] for config in configs.values()]
         for tag, config in configs.items():
             # profiles saved by older versions have no probe ports yet
@@ -1754,12 +1812,14 @@ def _select_best_sing():
                 ssh(f'umask 077; cat > /etc/happvpn/hy2-profiles/{tag}.json',
                     stdin=json.dumps(_with_probe_ports(config, all_servers),
                                      separators=(',', ':')).encode(), timeout=20)
-        best_ms, best_tag = results[0]
+        group, ranking = _steady_first([tag for _, tag in results], configs, ports)
+        best_tag = ranking[0]
+        best_ms = next(ms for ms, tag in results if tag == best_tag)
         active_tag = best_tag
         exit_ip = None
-        if len(results) >= 2:
+        if len(group) >= 2:
             auto = _with_probe_ports(_sing_auto_config([configs[tag]['outbounds'][0]
-                                                        for _, tag in results[:AUTO_GROUP_SIZE]]),
+                                                        for tag in group]),
                                      all_servers)
             ssh('umask 077; cat > /etc/happvpn/hy2-profiles/auto.json',
                 stdin=json.dumps(auto, separators=(',', ':')).encode(), timeout=20)
@@ -1775,7 +1835,7 @@ def _select_best_sing():
             stdin=''.join(f'{tag}\t{ms}\t{now}\n' for ms, tag in results).encode(), timeout=20)
         ssh('umask 077; cat > /etc/happvpn/hy2-priority.new && '
             'mv /etc/happvpn/hy2-priority.new /etc/happvpn/hy2-priority',
-            stdin=''.join(f'{tag}\n' for _, tag in results).encode(), timeout=20)
+            stdin=''.join(f'{tag}\n' for tag in ranking).encode(), timeout=20)
         ssh(f'printf %s {active_tag} > /etc/happvpn/active-outbound; '
             'printf auto > /etc/happvpn/selection-mode', timeout=15)
     except Exception:
@@ -1784,7 +1844,7 @@ def _select_best_sing():
         _wait_sing_ready()
         raise
     emit({'ok': True, 'exitIP': exit_ip, 'tag': best_tag,
-          'note': f'{len(results)}/{len(tags)} sunucu çalışıyor; en hızlısı ({best_ms} ms) seçildi.'})
+          'note': f'{len(results)}/{len(tags)} sunucu çalışıyor; bağlantı düşürmeyen en hızlısı ({best_ms} ms) seçildi.'})
 
 
 def restart_vpn():
@@ -1853,7 +1913,7 @@ def active_test(emit_result=True, remote_port=1080):
         local_port = reservation.getsockname()[1]
     ssh_args = ['/usr/bin/ssh', '-i', str(SSH_KEY), '-o', 'BatchMode=yes',
                 '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=yes',
-                '-o', f'UserKnownHostsFile={KNOWN_HOSTS}', '-N',
+                '-o', f'UserKnownHostsFile={KNOWN_HOSTS}', '-o', 'HostKeyAlias=192.168.1.1', '-N',
                 '-L', f'{local_port}:127.0.0.1:{remote_port}', f'root@{HOST}']
     proc = subprocess.Popen(ssh_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
