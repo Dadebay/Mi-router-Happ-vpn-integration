@@ -37,3 +37,27 @@ swift build -c release
 Uygulama kaynakları [main.swift](Sources/HappRouterApp/main.swift), SSH denetleyicisi [routerctl.py](Scripts/routerctl.py), router servis betikleri `Scripts/` altındadır. Özel SSH anahtarı ve firmware geri dönüş yedekleri `~/.happ-router/backups/` altında tutulur. Gilroy fontları yerel kullanıcı klasöründen paketlenir; depoda bulunmaz.
 
 Router'ın CPU'su tek çekirdeklidir. Hysteria2 bağlantı testi başarılı olsa da gerçek video hızı, sunucu ve internet hattına bağlıdır; telefon testi sonucu ayrıca gözlenmelidir. Wi-Fi hızını değerlendirirken önce router'a yerel bağlantıyı, sonra VPN üzerinden interneti ayrı ayrı ölçmek gerekir.
+
+## iOS: Mine VPN
+
+`ios/` klasörü, router olmadan iPhone'u doğrudan bağlayan uygulamadır. Gerekenler: Xcode, iOS 16 veya üstü iPhone ve **ücretli** Apple Developer hesabı (VPN izni ücretsiz hesapta verilmez).
+
+```bash
+brew install go xcodegen
+ios/build-libbox.sh          # VPN motoru (sing-box); bir kez, birkaç dakika sürer
+```
+
+`ios/Signing.xcconfig` dosyasını kendi bilgilerinizle oluşturun. `APP_ID` size özel olmalı, başka hesaptaki kimlik kullanılamaz:
+
+```
+DEVELOPMENT_TEAM = XXXXXXXXXX
+APP_ID = com.adiniz.minevpn
+```
+
+```bash
+cd ios && xcodegen generate && open MineVPN.xcodeproj
+```
+
+Xcode'da Settings → Accounts bölümünden hesabınıza girin, üstten iPhone'unuzu seçip Run'a basın. iPhone'da Geliştirici Modu açık olmalı.
+
+Depoda sunucu yoktur; uygulamada **Add server** ile abonelik linkinizi ekleyin. `android/app/src/vpn/assets/router_servers.txt` (hazır sunucular) ve `android/app/src/main/assets/crypt5-keys.json` (`happ://crypt5` linkleri için) varsa derleme sırasında uygulamaya eklenir. İkisi de gizlidir, depoya koymayın.

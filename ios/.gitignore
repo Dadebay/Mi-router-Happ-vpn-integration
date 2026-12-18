@@ -1,0 +1,9 @@
+Libbox.xcframework/
+MineVPN.xcodeproj/
+build/
+# Your Apple account, see Config.xcconfig
+Signing.xcconfig
+# Written by xcodegen from project.yml
+Info.plist
+*.entitlements
+build.log

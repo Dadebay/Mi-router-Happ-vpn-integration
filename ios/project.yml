@@ -1,0 +1,99 @@
+name: MineVPN
+options:
+  deploymentTarget: { iOS: "16.0" }
+  developmentLanguage: tk
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: 1
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+targets:
+  MineVPN:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+    postBuildScripts:
+      # Private and gitignored, the same files the Android vpn flavor bundles; the app works without them.
+      - name: Bundle private servers and crypt5 keys
+        basedOnDependencyAnalysis: false
+        script: |
+          for f in main/assets/crypt5-keys.json vpn/assets/router_servers.txt; do
+            src="$SRCROOT/../android/app/src/$f"
+            if [ -f "$src" ]; then cp "$src" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/"; fi
+          done
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS: -ObjC
+    info:
+      path: App/Info.plist
+      properties: &info
+        CFBundleDisplayName: Mine VPN
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        AppGroup: group.$(APP_ID)
+        UILaunchScreen: {}
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true } # pings read sing-box's API on 127.0.0.1
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    entitlements:
+      path: App/MineVPN.entitlements
+      properties: &entitlements
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.application-groups: [group.$(APP_ID)]
+    dependencies:
+      - target: Tunnel
+      - framework: Libbox.xcframework
+        embed: false
+      - sdk: libresolv.tbd
+  Tunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_ID).tunnel
+        OTHER_LDFLAGS: -ObjC
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: Mine VPN
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        AppGroup: group.$(APP_ID)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    entitlements:
+      path: Tunnel/Tunnel.entitlements
+      properties: *entitlements
+    dependencies:
+      - framework: Libbox.xcframework
+        embed: false
+      - sdk: libresolv.tbd
+      - sdk: UIKit.framework
+      - sdk: NetworkExtension.framework
+  Tests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests, Shared, App/Pinger.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_ID).tests
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS: -ObjC
+    dependencies:
+      - framework: Libbox.xcframework
+        embed: false
+      - sdk: libresolv.tbd
+schemes:
+  MineVPN:
+    build: { targets: { MineVPN: all } }
+    test: { targets: [Tests] }

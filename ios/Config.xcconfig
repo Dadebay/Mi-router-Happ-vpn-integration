@@ -1,0 +1,4 @@
+// Bundle ids are unique worldwide: to sign with another Apple account, set your own
+// APP_ID and DEVELOPMENT_TEAM in Signing.xcconfig (not committed).
+APP_ID = com.dadebay.minevpn
+#include? "Signing.xcconfig"
