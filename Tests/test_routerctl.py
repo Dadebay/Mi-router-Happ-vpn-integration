@@ -206,74 +206,110 @@ class Hysteria2Tests(unittest.TestCase):
 
 
 class BackupSubscriptionTests(unittest.TestCase):
-    def test_same_host_hysteria_is_checked_after_existing_shadowsocks(self):
-        calls = []
+    @staticmethod
+    def profile(tag, server, kind='hysteria2', **extra):
+        return routerctl._sing_config({'type': kind, 'tag': tag, 'server': server,
+                                       'server_port': 443, **extra})
 
-        def fake_ssh(command, stdin=None, timeout=60):
-            calls.append(command)
-            if command == 'cat /etc/happvpn/sing-box.json':
-                return b'{"outbounds":[]}'
-            if command == 'cat /etc/happvpn/nodes.json':
-                return b'[{"tag":"ss-new-0","address":"same.example","protocol":"Shadowsocks"}]'
-            if command == 'cat /etc/happvpn/hy2-priority':
-                return b'ss-new-0\n'
-            if command == 'cat /etc/happvpn/selection-mode':
-                return b'auto'
-            return b''
-
-        candidates = [
-            ({'tag': 'ss-new-0', 'address': 'same.example', 'protocol': 'Shadowsocks'},
-             {'outbounds': [{'tag': 'ss-new-0'}]}),
-            ({'tag': 'hy2-new-0', 'address': 'same.example', 'protocol': 'Hysteria2'},
-             {'outbounds': [{'tag': 'hy2-new-0'}]}),
-        ]
-        with patch.object(routerctl, 'sing_backend', return_value=True), \
-             patch.object(routerctl, 'parse_backup_candidates', return_value=candidates), \
-             patch.object(routerctl, 'ssh', side_effect=fake_ssh), \
-             patch.object(routerctl, '_sing_exit_probe', return_value='203.0.113.1'), \
-             patch.object(routerctl, '_hy2_switch', return_value=('203.0.113.2', 900)) as switch, \
-             patch.object(routerctl, '_wait_sing_ready'), \
-             patch.object(routerctl, 'emit') as emit:
-            routerctl.append_backup('https://new.example/sub/token')
-
-        switch.assert_called_once()
-        self.assertIn('hy2-new-0', emit.call_args.args[0]['nodes'][0]['tag'])
-        self.assertTrue(any('hy2-priority.new' in command for command in calls))
-
-    def test_backup_can_be_added_when_saved_exit_is_already_down(self):
-        calls = []
-        old_config = b'{"outbounds":[{"tag":"hy2-hey-0"}]}'
+    def run_backup(self, candidates, nodes, side_probe, saved=(), exit_probe='203.0.113.1',
+                   switch='203.0.113.1'):
+        """Returns (emitted value, ssh calls, files in the staged profile folder)."""
+        calls, staged = [], {}
+        old_config = b'{"outbounds":[{"tag":"old"}]}'
+        answers = {'cat /etc/happvpn/sing-box.json': old_config,
+                   'cat /etc/happvpn/nodes.json': json.dumps(nodes).encode(),
+                   'cat /etc/happvpn/hy2-priority': b'hy2-hey-0\n',
+                   'cat /etc/happvpn/selection-mode': b'auto'}
 
         def fake_ssh(command, stdin=None, timeout=60):
             calls.append((command, stdin))
-            if command == 'cat /etc/happvpn/sing-box.json':
-                return old_config
-            if command == 'cat /etc/happvpn/nodes.json':
-                return b'[{"tag":"hy2-hey-0","address":"old.example"}]'
-            if command == 'cat /etc/happvpn/hy2-priority':
-                return b'hy2-hey-0\n'
-            if command == 'cat /etc/happvpn/selection-mode':
+            if command.startswith('for f in /etc/happvpn/hy2-profiles'):
+                return ''.join(f'{tag}\t{json.dumps(config)}\n' for tag, config in saved).encode()
+            if command.startswith('cat /etc/happvpn/active-outbound'):
                 return b'auto'
-            return b''
+            if 'tar -xf -' in command:
+                with tarfile.open(fileobj=io.BytesIO(stdin)) as bundle:
+                    for entry in bundle:
+                        staged[entry.name] = json.load(bundle.extractfile(entry))
+            return answers.get(command, b'')
 
-        candidates = [({'tag': 'ss-new-0', 'address': 'new.example',
-                        'protocol': 'Shadowsocks'},
-                       {'outbounds': [{'tag': 'ss-new-0'}]})]
+        def effect(value):
+            return {'side_effect': value} if isinstance(value, Exception) else {'return_value': value}
+
         with patch.object(routerctl, 'sing_backend', return_value=True), \
              patch.object(routerctl, 'parse_backup_candidates', return_value=candidates), \
              patch.object(routerctl, 'ssh', side_effect=fake_ssh), \
-             patch.object(routerctl, '_sing_exit_probe', side_effect=RuntimeError('down')) as probe, \
-             patch.object(routerctl, '_hy2_switch', return_value=('203.0.113.4', 800)), \
+             patch.object(routerctl.time, 'sleep'), \
+             patch.object(routerctl, '_sing_exit_probe', **effect(exit_probe)), \
+             patch.object(routerctl, '_hy2_side_probe', side_effect=side_probe), \
+             patch.object(routerctl, '_hy2_switch', **effect(switch)), \
              patch.object(routerctl, '_wait_sing_ready'), \
              patch.object(routerctl, 'emit') as emit:
-            routerctl.append_backup('https://new.example/sub/token')
+            try:
+                routerctl.append_backup('https://new.example/sub/token')
+            except RuntimeError as error:
+                return error, calls, staged
+        return emit.call_args.args[0], calls, staged
 
-        self.assertEqual(probe.call_count, 1)
-        self.assertTrue(any(stdin == old_config and 'sing-box.json' in command
-                            for command, stdin in calls))
+    def test_same_host_hysteria_is_checked_after_existing_shadowsocks(self):
+        result, calls, _ = self.run_backup(
+            [({'tag': 'ss-new-0', 'address': 'same.example', 'protocol': 'Shadowsocks'},
+              self.profile('ss-new-0', 'same.example', 'shadowsocks')),
+             ({'tag': 'hy2-new-0', 'address': 'same.example', 'protocol': 'Hysteria2'},
+              self.profile('hy2-new-0', 'same.example'))],
+            [{'tag': 'ss-new-0', 'address': 'same.example', 'protocol': 'Shadowsocks'}],
+            lambda config: ('203.0.113.2', 900))
+        self.assertEqual([node['tag'] for node in result['nodes']], ['hy2-new-0'])
         self.assertTrue(any('hy2-priority.new' in command for command, _ in calls))
-        self.assertEqual(emit.call_args.args[0]['count'], 1)
-        self.assertIn('çalışmıyordu', emit.call_args.args[0]['note'])
+
+    def test_every_working_server_joins_list_probes_and_auto_group(self):
+        old = self.profile('hy2-hey-0', 'old.example')
+        auto = routerctl._sing_auto_config(old['outbounds'])
+        result, _, staged = self.run_backup(
+            [({'tag': f'hy2-new-vl{i}', 'address': f'192.0.2.{i}', 'protocol': 'VLESS'},
+              self.profile(f'hy2-new-vl{i}', f'192.0.2.{i}', 'vless', uuid='same')) for i in range(8)],
+            [{'tag': 'hy2-hey-0', 'address': 'old.example', 'protocol': 'Hysteria2'}],
+            lambda config: ('203.0.113.2', 900), saved=[('hy2-hey-0', old), ('auto', auto)])
+        self.assertEqual(result['count'], 8)
+        self.assertEqual(len(staged), 10)
+        for name, config in staged.items():
+            probes = [i['tag'] for i in config['inbounds'] if i['tag'].startswith('probe:')]
+            self.assertEqual(len(probes), 9, name)
+        group = staged['auto.json']['outbounds'][0]['outbounds']
+        self.assertEqual((group[0], len(group)), ('hy2-hey-0', routerctl.AUTO_GROUP_SIZE))
+        self.assertEqual(staged['hy2-hey-0.json']['route']['final'], 'hy2-hey-0')
+
+    def test_refused_address_uses_another_address_of_the_same_server_only(self):
+        def side_probe(config):
+            if config['outbounds'][0]['server'] != '192.0.2.2':
+                raise RuntimeError('refused')
+            return '203.0.113.2', 300
+
+        result, _, staged = self.run_backup(
+            [({'tag': f'hy2-new-vl{i}', 'address': f'192.0.2.{i}', 'protocol': 'VLESS'},
+              self.profile(f'hy2-new-vl{i}', f'192.0.2.{i}', 'vless', uuid=user))
+             for i, user in ((1, 'same'), (2, 'same'), (3, 'other'))], [], side_probe)
+        self.assertEqual({node['tag'] for node in result['nodes']}, {'hy2-new-vl1', 'hy2-new-vl2'})
+        self.assertEqual(staged['hy2-new-vl1.json']['outbounds'][0]['server'], '192.0.2.2')
+
+    def test_backup_can_be_added_when_saved_exit_is_already_down(self):
+        result, calls, _ = self.run_backup(
+            [({'tag': 'ss-new-0', 'address': 'new.example', 'protocol': 'Shadowsocks'},
+              self.profile('ss-new-0', 'new.example', 'shadowsocks'))],
+            [{'tag': 'hy2-hey-0', 'address': 'old.example'}],
+            lambda config: ('203.0.113.4', 800), exit_probe=RuntimeError('down'))
+        self.assertTrue(any('hy2-priority.new' in command for command, _ in calls))
+        self.assertEqual(result['count'], 1)
+        self.assertIn('çalışmıyordu', result['note'])
+
+    def test_vless_lines_of_a_backup_subscription_are_read(self):
+        line = ('vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443'
+                '?type=ws&security=tls&host=cdn.example&path=%2Fws#Germany')
+        with patch.object(routerctl, 'fetch_subscription', return_value=line + '\n'
+                          + line.replace('type=ws', 'type=xhttp')):
+            candidates = routerctl.parse_backup_candidates('https://www.new.example/sub')
+        self.assertEqual([(n['tag'], n['protocol']) for n, _ in candidates], [('hy2-new-vl0', 'VLESS')])
+        self.assertEqual(candidates[0][1]['route']['final'], 'hy2-new-vl0')
 
     def test_shadowsocks_2022_works_only_for_sing_box_backups(self):
         server_key = base64.b64encode(b'a' * 16).decode('ascii')
@@ -301,35 +337,25 @@ class BackupSubscriptionTests(unittest.TestCase):
         self.assertNotIn('hy-secret', json.dumps([node for node, _ in candidates]))
 
     def test_failed_candidate_does_not_replace_existing_priority(self):
-        calls = []
-        old_config = b'{"outbounds":[{"tag":"hy2-hey-0"}]}'
-        def fake_ssh(command, stdin=None, timeout=60):
-            calls.append((command, stdin))
-            if command == 'cat /etc/happvpn/sing-box.json':
-                return old_config
-            if command == 'cat /etc/happvpn/nodes.json':
-                return b'[{"tag":"hy2-hey-0"}]'
-            if command == 'cat /etc/happvpn/hy2-priority':
-                return b'hy2-hey-0\n'
-            if command == 'cat /etc/happvpn/selection-mode':
-                return b'auto'
-            return b''
-        candidates = [({'tag': 'ss-globalxm-0', 'address': 'ss.example',
-                        'protocol': 'Shadowsocks'},
-                       {'outbounds': [{'tag': 'ss-globalxm-0'}]})]
-        with patch.object(routerctl, 'sing_backend', return_value=True), \
-             patch.object(routerctl, 'parse_backup_candidates', return_value=candidates), \
-             patch.object(routerctl, 'ssh', side_effect=fake_ssh), \
-             patch.object(routerctl, '_hy2_switch', side_effect=RuntimeError('failed')), \
-             patch.object(routerctl, '_wait_sing_ready'), \
-             patch.object(routerctl, '_sing_exit_probe'):
-            with self.assertRaisesRegex(RuntimeError, 'mevcut VPN korundu'):
-                routerctl.append_backup('https://subs.example/sub/token')
-        self.assertTrue(any(stdin == old_config and 'sing-box.json' in command
-                            for command, stdin in calls))
-        self.assertFalse(any('hy2-priority.new' in command for command, _ in calls))
-        self.assertIn('printf auto > /etc/happvpn/selection-mode',
-                      [command for command, _ in calls])
+        candidates = [({'tag': 'ss-globalxm-0', 'address': 'ss.example', 'protocol': 'Shadowsocks'},
+                       self.profile('ss-globalxm-0', 'ss.example', 'shadowsocks'))]
+        error, calls, _ = self.run_backup(candidates, [{'tag': 'hy2-hey-0'}], RuntimeError('failed'))
+        self.assertIn('mevcut VPN korundu', str(error))
+        self.assertFalse(any('hy2-priority.new' in command and stdin for command, stdin in calls))
+        self.assertTrue(any('printf auto > /etc/happvpn/selection-mode' in command
+                            for command, _ in calls))
+
+    def test_list_that_breaks_the_live_vpn_is_rolled_back(self):
+        old = self.profile('hy2-hey-0', 'old.example')
+        with patch.object(routerctl, '_sing_exit_probe_retry', side_effect=RuntimeError('down')):
+            error, calls, _ = self.run_backup(
+                [({'tag': 'hy2-new-0', 'address': 'new.example', 'protocol': 'Hysteria2'},
+                  self.profile('hy2-new-0', 'new.example'))], [], lambda config: ('203.0.113.2', 9),
+                saved=[('hy2-hey-0', old), ('auto', routerctl._sing_auto_config(old['outbounds']))],
+                switch=RuntimeError('down'))
+        self.assertIn('önceki profil korundu', str(error))
+        self.assertTrue(any(stdin == b'{"outbounds":[{"tag":"old"}]}' for _, stdin in calls))
+        self.assertFalse(any('mv hy2-profiles.stage' in command for command, _ in calls))
 
 
 class CandidateProbeTests(unittest.TestCase):

@@ -396,6 +396,33 @@ private final class DashboardModel: ObservableObject {
         }
     }
 
+    func restartVPN() {
+        guard !busy else { return }
+        busy = true
+        serverActionError = nil
+        notify("Router VPN yeniden başlatılıyor (1-2 dakika)…")
+        Task {
+            do {
+                let data = try await Task.detached(priority: .utility) {
+                    try Backend.run("restart-vpn")
+                }.value
+                let result = try JSONDecoder().decode(BackendResult.self, from: data)
+                if result.ok {
+                    notify(result.note ?? "Router VPN yeniden başlatıldı", .success)
+                } else {
+                    let detail = result.error ?? "VPN yeniden başlatılamadı."
+                    serverActionError = detail
+                    notify(detail, .error)
+                }
+            } catch {
+                serverActionError = error.localizedDescription
+                notify(error.localizedDescription, .error)
+            }
+            busy = false
+            refresh()
+        }
+    }
+
     func appendBackup() {
         let source = backupSubscription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !busy else { return }
@@ -1711,10 +1738,10 @@ private struct ContentView: View {
 
     private var backupSubscriptionCard: some View {
         Card("Yedek abonelik ekle",
-             subtitle: "Çalışan sunucuları mevcut listenin sonuna ekler; etkin bağlantıyı korur.",
+             subtitle: "Çalışan bütün sunucuları mevcut listeye ekler; sonda VPN bir kez yeniden başlar.",
              symbol: "plus.square.on.square") {
             HStack {
-                SecureField("HTTPS abonelik adresi", text: $model.backupSubscription)
+                SecureField("HTTPS veya happ://crypt5 abonelik adresi", text: $model.backupSubscription)
                     .textFieldStyle(.roundedBorder)
                     .disabled(model.busy)
                 Button { model.backupSubscription = NSPasteboard.general.string(forType: .string) ?? "" } label: {
@@ -1739,7 +1766,21 @@ private struct ContentView: View {
         return "\(aliveNodes.count) / \(nodes.count) çalışıyor · \(selectionText.lowercased()) · en hızlısı üstte"
     }
 
-    @ViewBuilder private var serversAccessory: some View {
+    private var serversAccessory: some View {
+        HStack(spacing: 8) {
+            if !isDirect && model.status != nil {
+                Button { model.restartVPN() } label: {
+                    Label("VPN'i yeniden başlat", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(AppActionButtonStyle(prominent: false))
+                .disabled(model.busy || model.reachable != true)
+                .help("Router'daki VPN'i aynı sunucu ayarıyla yeniden başlatır. Bağlantı 1-2 dakika kesilir.")
+            }
+            serverSelectionAccessory
+        }
+    }
+
+    @ViewBuilder private var serverSelectionAccessory: some View {
         if model.status?.selectionMode == "unavailable" {
             Badge(text: "Yardımcılar gerekli", color: .orange)
         } else if slowProbe || model.status?.selectionMode == "manual" {
@@ -1755,16 +1796,16 @@ private struct ContentView: View {
     }
 
     private var serversCard: some View {
-        // sing-box: yalnızca gerçek çıkış testini geçenler, en hızlısı üstte.
-        let list = slowProbe ? aliveNodes : nodes
+        // sing-box: yalnızca gerçek çıkış testini geçenler, en hızlısı üstte; hiçbiri geçmezse liste boş kalmasın.
+        let list = slowProbe && !aliveNodes.isEmpty ? aliveNodes : nodes
         let hidden = nodes.count - list.count
         return Card("Sunucular", subtitle: serversSubtitle, symbol: "server.rack",
                     accessory: { serversAccessory }) {
             if list.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "tray").font(.title2).foregroundStyle(.secondary)
-                    Text(nodes.isEmpty ? "Henüz sunucu listesi yok" : "Çalışan sunucu yok").font(AppFont.semiBold(13))
-                    Text(nodes.isEmpty ? "Aşağıdan VPN aboneliği ekle." : "En iyiyi seç ile sunucuları tara.")
+                    Text("Henüz sunucu listesi yok").font(AppFont.semiBold(13))
+                    Text("Aşağıdan VPN aboneliği ekle.")
                         .font(AppFont.regular(12)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 14)
@@ -1779,12 +1820,12 @@ private struct ContentView: View {
                     .font(AppFont.semiBold(10)).foregroundStyle(.secondary)
                     .padding(.horizontal, 10).padding(.bottom, 4)
                     ForEach(list) { node in
-                        nodeRow(node, fastest: node.tag == list.first?.tag && node.delay != nil)
+                        nodeRow(node, fastest: node.alive == true && node.tag == list.first?.tag && node.delay != nil)
                     }
                 }
             }
             if slowProbe && hidden > 0 {
-                Label("\(hidden) sunucu son taramada yanıt vermedi, listede gösterilmiyor.",
+                Label("\(hidden) sunucu son 30 dakikada yanıt vermedi, listede gösterilmiyor.",
                       systemImage: "eye.slash")
                     .font(AppFont.regular(11)).foregroundStyle(.secondary)
             }
@@ -1795,7 +1836,7 @@ private struct ContentView: View {
             }
             DisclosureGroup {
                 Text(slowProbe
-                     ? "ms, router'ın bu sunucu üzerinden yaptığı son deneme isteğinin süresidir; canlı hız ölçümü değildir. Yeşil: hızlı, turuncu: orta, kırmızı: yavaş. En iyiyi seç tüm sunucuları yeniden dener. Hepsi kesilirse VPN koruması doğrudan internete geçişi engeller."
+                     ? "ms, router'ın her 5 dakikada bu sunucu üzerinden yaptığı deneme isteğinin süresidir; ölçüm aktif sunucuyu ve çıkış IP'sini değiştirmez. Yeşil: hızlı, turuncu: orta, kırmızı: yavaş. En iyiyi seç tüm sunucuları yeniden dener. Hepsi kesilirse VPN koruması doğrudan internete geçişi engeller."
                      : "ms, router üzerinden yapılan son VPN çıkış testinin süresidir; canlı hız ölçümü değildir. Etkin sunucu düzenli ölçülür. Hepsi kesilirse VPN koruması doğrudan internete geçişi engeller.")
                     .font(AppFont.regular(12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

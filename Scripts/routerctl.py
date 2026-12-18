@@ -97,7 +97,8 @@ def install_sing_helpers():
     source = script_directory()
     scripts = ('router-event.sh', 'mode.sh', 'dns-relay.lua', 'node-helper.lua',
                'happ-sing-failover.sh', 'happ-sing-delayed-start.sh',
-               'expiry-check.sh', 'usage-sample.lua', 'diagnostic-backup.sh')
+               'expiry-check.sh', 'usage-sample.lua', 'diagnostic-backup.sh',
+               'probe-latency.sh')
     for name in scripts:
         content = (source / name).read_bytes()
         ssh(f'umask 077; cat > /etc/happvpn/{name} && chmod 700 /etc/happvpn/{name}',
@@ -114,11 +115,13 @@ def install_sing_helpers():
     retained = [line for line in existing if not any(item in line for item in (
         '/etc/happvpn/happ-sing-failover.sh', '/etc/happvpn/expiry-check.sh',
         '/etc/happvpn/sing-box-failover.sh', '/etc/happvpn/switch-node.sh',
-        '/etc/happvpn/usage-sample.lua', '/etc/happvpn/diagnostic-backup.sh'))]
+        '/etc/happvpn/usage-sample.lua', '/etc/happvpn/diagnostic-backup.sh',
+        '/etc/happvpn/probe-latency.sh'))]
     cron = '\n'.join(retained + [
         '* * * * * /etc/happvpn/happ-sing-failover.sh',
         '*/5 * * * * /etc/happvpn/expiry-check.sh',
         '* * * * * /etc/happvpn/usage-sample.lua',
+        '*/5 * * * * /etc/happvpn/probe-latency.sh',
         '5 0 * * * /etc/happvpn/diagnostic-backup.sh']) + '\n'
     ssh('umask 077; cat > /etc/crontabs/root && /etc/init.d/cron restart',
         stdin=cron.encode('utf-8'), timeout=20)
@@ -964,6 +967,17 @@ def _sing_exit_probe():
     return validated_exit_ip(result, version=4)
 
 
+def _sing_exit_probe_retry():
+    # right after a restart the urltest group has not measured yet; the first request can fail
+    for attempt in range(4):
+        try:
+            return _sing_exit_probe()
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(8)
+
+
 def _sing_exit_probe_ms():
     result = ssh('/usr/bin/lua5.3 /etc/happvpn/node-helper.lua check-ms 1080',
                  timeout=25).decode('ascii', 'replace').strip().split('\t')
@@ -997,8 +1011,11 @@ def _hy2_candidates(profiles, selected_tag, current_tag, priority_tags=()):
 
 def _hy2_side_probe(config):
     """Measure a profile in a second sing-box on :11090, so the live VPN is never restarted."""
+    final = config['route']['final']
+    own = [outbound for outbound in config['outbounds'] if outbound['tag'] == final]
     probe = dict(config, inbounds=[{'type': 'socks', 'tag': 'probe-in',
-                                    'listen': '127.0.0.1', 'listen_port': 11090}])
+                                    'listen': '127.0.0.1', 'listen_port': 11090}],
+                 outbounds=own or config['outbounds'], route={'final': final})
     result = ssh('umask 077; cat > /tmp/happ-probe.json; '
                  '/usr/bin/sing-box run -c /tmp/happ-probe.json >/dev/null 2>&1 & pid=$!; '
                  'i=0; while [ "$i" -lt 45 ] && ! netstat -lnt 2>/dev/null | grep -q ":11090 "; do '
@@ -1056,6 +1073,8 @@ def probe_hy2_profile(source, selected_tag=None):
 
 def install_hy2_profile(source, expires_at, selected_tag=None):
     profiles = parse_hy2_profiles(source)
+    all_servers = [config['outbounds'][0] for _, config in profiles]
+    profiles = [(node, _with_probe_ports(config, all_servers)) for node, config in profiles]
     previous_mode = ssh('cat /etc/happvpn/mode 2>/dev/null || echo vpn').decode().strip()
     current_tag = ssh('cat /etc/happvpn/active-outbound 2>/dev/null || true').decode().strip()
     priority = ssh('cat /etc/happvpn/hy2-priority 2>/dev/null || true').decode().splitlines()
@@ -1094,8 +1113,9 @@ def install_hy2_profile(source, expires_at, selected_tag=None):
         active_tag = None
         if not selected_tag and len(measured) >= 2:
             config_by_tag = {node['tag']: config for node, config in profiles}
-            auto = _sing_auto_config([config_by_tag[node['tag']]['outbounds'][0]
-                                      for _, node in measured[:AUTO_GROUP_SIZE]])
+            auto = _with_probe_ports(
+                _sing_auto_config([config_by_tag[node['tag']]['outbounds'][0]
+                                   for _, node in measured[:AUTO_GROUP_SIZE]]), all_servers)
             ssh('umask 077; cat > /etc/happvpn/hy2-profiles.stage/auto.json',
                 stdin=json.dumps(auto, separators=(',', ':')).encode(), timeout=20)
             try:
@@ -1175,10 +1195,30 @@ def _sing_auto_config(outbounds):
     config = _sing_config(outbounds[0])
     config['outbounds'] = [{'type': 'urltest', 'tag': 'auto',
                             'outbounds': [outbound['tag'] for outbound in outbounds],
-                            'url': 'https://www.gstatic.com/generate_204', 'interval': '1m',
+                            'url': 'https://www.gstatic.com/generate_204', 'interval': '30s',
                             'tolerance': 300, 'idle_timeout': '30m'}] + list(outbounds)
     config['route'] = {'final': 'auto'}
     return config
+
+
+PROBE_PORT_BASE = 11100
+
+
+def _with_probe_ports(config, outbounds):
+    """Give every saved server its own local SOCKS port (inbound probe:<tag>) in the live
+    sing-box, so probe-latency.sh can time each one without touching the VPN route or exit IP."""
+    present = {outbound['tag'] for outbound in config['outbounds']}
+    merged = config['outbounds'] + [o for o in outbounds if o['tag'] not in present]
+    servers = [o for o in merged if o['type'] != 'urltest']
+    route = config['route']
+    rules = [rule for rule in route.get('rules', [])
+             if not any(str(tag).startswith('probe:') for tag in rule.get('inbound', []))]
+    return dict(config, outbounds=merged,
+                inbounds=[i for i in config['inbounds'] if not i['tag'].startswith('probe:')] + [
+                    {'type': 'socks', 'tag': f'probe:{o["tag"]}', 'listen': '127.0.0.1',
+                     'listen_port': PROBE_PORT_BASE + index} for index, o in enumerate(servers)],
+                route=dict(route, rules=[{'inbound': [f'probe:{o["tag"]}'], 'outbound': o['tag']}
+                                         for o in servers] + rules))
 
 
 def _sing_config(outbound):
@@ -1218,25 +1258,81 @@ def parse_backup_candidates(source):
                     'address': server['server'], 'port': server['server_port'],
                     'country': '', 'protocol': 'Shadowsocks'}
             candidates.append((node, _sing_config(outbound)))
-        elif line.startswith(('hysteria2://', 'hy2://')):
+        elif line.startswith(('hysteria2://', 'hy2://', 'vless://')):
             try:
                 original, config = parse_hy2_profiles(line)[0]
             except ValueError:
                 continue
-            tag = f'hy2-{slug}-{counts["hy2"]}'
-            counts['hy2'] += 1
+            kind = 'vl' if line.startswith('vless://') else ''
+            tag = f'hy2-{slug}-{kind}{counts[kind]}'
+            counts[kind] += 1
             config['outbounds'][0]['tag'] = tag
             config['route']['final'] = tag
             node = {**original, 'tag': tag, 'name': f'{slug} · {original["name"]}'[:80]}
             candidates.append((node, config))
     if not candidates:
-        raise ValueError('Abonelikte desteklenen Shadowsocks veya Hysteria2 profili bulunamadı.')
+        raise ValueError('Abonelikte desteklenen Shadowsocks, Hysteria2 veya VLESS WebSocket profili bulunamadı.')
     if len(candidates) > 50:
         raise ValueError('Profil listesi çok büyük.')
     # Try the lightweight encrypted TCP fallback first. Keep one working
     # endpoint per address and protocol so a Hysteria2 profile sharing the
     # Shadowsocks host still gets tested as a separate fallback.
     return sorted(candidates, key=lambda entry: entry[0]['protocol'] != 'Shadowsocks')
+
+
+def _server_identity(outbound):
+    """Everything but name and IP: equal for several addresses of one server."""
+    return {key: value for key, value in outbound.items() if key not in ('tag', 'server')}
+
+
+def _verify_backups(candidates, existing_endpoints):
+    """Side-probe each new server (the live VPN keeps running); returns [(node, config, delay)]."""
+    verified, failed = [], []
+    last_error = None
+
+    def verify(node, config):
+        _, delay = _hy2_side_probe(config)
+        node['delay'], node['lastTry'] = delay, int(time.time())
+        verified.append((node, config, delay))
+
+    for node, config in candidates:
+        endpoint = (node['address'], node['protocol'])
+        if endpoint in existing_endpoints | {(n['address'], n['protocol']) for n, _, _ in verified}:
+            continue
+        try:
+            verify(node, config)
+        except Exception as exc:
+            last_error = exc
+            failed.append((node, config))
+    # The ISP refuses single IPs of a server that has several: dial such a server on a working one.
+    for node, config in failed:
+        outbound = config['outbounds'][0]
+        working = [(delay, other['outbounds'][0]['server']) for _, other, delay in verified
+                   if _server_identity(other['outbounds'][0]) == _server_identity(outbound)]
+        if working:
+            outbound['server'] = min(working)[1]
+            try:
+                verify(node, config)
+            except Exception as exc:
+                last_error = exc
+    if not verified:
+        raise RuntimeError('Yeni abonelikte router üzerinden çalışan yedek bulunamadı; '
+                           'mevcut VPN korundu.') from last_error
+    return verified
+
+
+def _merge_backup_configs(saved, verified):
+    """Saved profiles + new servers: every profile gets every probe port, the auto group free places."""
+    own = {tag: config['outbounds'][0] for tag, config in saved.items() if tag != 'auto'}
+    new = [config['outbounds'][0] for _, config, _ in sorted(verified, key=lambda item: item[2])]
+    own.update((outbound['tag'], outbound) for outbound in new)
+    servers = list(own.values())
+    merged = {tag: _with_probe_ports(_sing_config(outbound), servers) for tag, outbound in own.items()}
+    if 'auto' in saved:
+        group = [own[tag] for tag in saved['auto']['outbounds'][0]['outbounds'] if tag in own]
+        group += [outbound for outbound in new if outbound not in group]
+        merged['auto'] = _with_probe_ports(_sing_auto_config(group[:AUTO_GROUP_SIZE]), servers)
+    return merged
 
 
 def append_backup(source):
@@ -1247,72 +1343,67 @@ def append_backup(source):
     old_nodes = json.loads(ssh('cat /etc/happvpn/nodes.json').decode('utf-8'))
     old_priority = ssh('cat /etc/happvpn/hy2-priority').decode('ascii').splitlines()
     old_selection = ssh('cat /etc/happvpn/selection-mode').decode('ascii').strip()
+    active_tag = ssh('cat /etc/happvpn/active-outbound 2>/dev/null || true').decode().strip()
+    saved = {}
+    for line in ssh('for f in /etc/happvpn/hy2-profiles/*.json; do [ -s "$f" ] || continue; '
+                    'printf "%s\\t" "$(basename "$f" .json)"; tr -d "\\n" < "$f"; echo; done').decode().splitlines():
+        tag, _, content = line.partition('\t')
+        saved[tag] = json.loads(content)
     try:
         _sing_exit_probe()
         old_exit_worked = True
     except Exception:
         old_exit_worked = False
-    existing_endpoints = {(node.get('address'), node.get('protocol'))
-                          for node in old_nodes}
-    tested = False
-    verified = []
-    last_error = None
-    successful_endpoints = set()
+    # failover must not restart sing-box in between
     ssh('printf manual > /etc/happvpn/selection-mode', timeout=15)
     try:
-        for node, config in candidates:
-            endpoint = (node['address'], node['protocol'])
-            if endpoint in existing_endpoints or endpoint in successful_endpoints:
-                continue
-            payload = json.dumps(config, separators=(',', ':')).encode('utf-8')
+        verified = _verify_backups(candidates, {(node.get('address'), node.get('protocol'))
+                                                for node in old_nodes})
+        merged = _merge_backup_configs(saved, verified)
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w', format=tarfile.USTAR_FORMAT) as bundle:
+            for tag, config in merged.items():
+                content = json.dumps(config, separators=(',', ':')).encode()
+                entry = tarfile.TarInfo(f'{tag}.json')
+                entry.size, entry.mode = len(content), 0o600
+                bundle.addfile(entry, io.BytesIO(content))
+        stage = '/etc/happvpn/hy2-profiles.stage'
+        ssh(f'umask 077; rm -rf {stage}; mkdir {stage} && tar -xf - -C {stage}',
+            stdin=archive.getvalue(), timeout=30)
+        if active_tag in merged:
+            ssh(f'/usr/bin/sing-box check -c {stage}/{active_tag}.json', timeout=60)
+            # One restart: the new servers' probe ports must exist in the live sing-box.
             try:
-                ssh('umask 077; cat > /tmp/happ-backup-candidate.json && '
-                    '/usr/bin/sing-box check -c /tmp/happ-backup-candidate.json',
-                    stdin=payload, timeout=30)
-                tested = True
-                exit_ip, delay = _hy2_switch('/tmp/happ-backup-candidate.json', measure=True)
+                try:
+                    _hy2_switch(f'{stage}/{active_tag}.json')
+                except Exception:
+                    _sing_exit_probe_retry()
             except Exception as exc:
-                last_error = exc
-                continue
-            node['delay'] = delay
-            node['lastTry'] = int(time.time())
-            verified.append((node, config, exit_ip))
-            successful_endpoints.add(endpoint)
-            if len(successful_endpoints) >= 2:
-                break
-    finally:
-        try:
-            if tested:
                 ssh('umask 077; cat > /etc/happvpn/sing-box.json && '
                     '/etc/init.d/happ-sing restart', stdin=old_config, timeout=30)
                 _wait_sing_ready()
                 if old_exit_worked:
-                    _sing_exit_probe()
-            ssh('rm -f /tmp/happ-backup-candidate.json', timeout=15)
-        finally:
-            if old_selection == 'auto':
-                ssh('printf auto > /etc/happvpn/selection-mode', timeout=15)
-    if not verified:
-        raise RuntimeError('Yeni abonelikte router üzerinden çalışan yedek bulunamadı; '
-                           'mevcut VPN korundu.') from last_error
-    incoming_tags = {node['tag'] for node, _, _ in verified}
-    merged_nodes = [node for node in old_nodes if node.get('tag') not in incoming_tags]
-    merged_nodes.extend(node for node, _, _ in verified)
-    priority = [tag for tag in old_priority if tag not in incoming_tags]
-    priority.extend(node['tag'] for node, _, _ in verified)
-    for node, config, _ in verified:
-        tag = node['tag']
-        ssh(f'umask 077; cat > /etc/happvpn/hy2-profiles/{tag}.json.new && '
-            f'chmod 600 /etc/happvpn/hy2-profiles/{tag}.json.new && '
-            f'mv /etc/happvpn/hy2-profiles/{tag}.json.new '
-            f'/etc/happvpn/hy2-profiles/{tag}.json',
-            stdin=json.dumps(config, separators=(',', ':')).encode('utf-8'), timeout=20)
-    ssh('umask 077; cat > /etc/happvpn/nodes.json.new',
-        stdin=json.dumps(merged_nodes, ensure_ascii=False).encode('utf-8'), timeout=20)
-    ssh('umask 077; cat > /etc/happvpn/hy2-priority.new',
-        stdin=('\n'.join(priority) + '\n').encode('ascii'), timeout=20)
-    ssh('mv /etc/happvpn/nodes.json.new /etc/happvpn/nodes.json && '
-        'mv /etc/happvpn/hy2-priority.new /etc/happvpn/hy2-priority', timeout=20)
+                    raise RuntimeError('Yeni liste ile VPN çıkışı doğrulanamadı; '
+                                       'önceki profil korundu.') from exc
+        incoming_tags = {node['tag'] for node, _, _ in verified}
+        merged_nodes = [node for node in old_nodes if node.get('tag') not in incoming_tags]
+        merged_nodes.extend(node for node, _, _ in verified)
+        priority = [tag for tag in old_priority if tag not in incoming_tags]
+        priority.extend(node['tag'] for node, _, _ in verified)
+        ssh('umask 077; cat > /etc/happvpn/nodes.json.new',
+            stdin=json.dumps(merged_nodes, ensure_ascii=False).encode('utf-8'), timeout=20)
+        ssh('umask 077; cat > /etc/happvpn/hy2-priority.new',
+            stdin=('\n'.join(priority) + '\n').encode('ascii'), timeout=20)
+        ssh('set -e; cd /etc/happvpn; rm -rf hy2-profiles.previous; '
+            'mv hy2-profiles hy2-profiles.previous; mv hy2-profiles.stage hy2-profiles; '
+            'mv nodes.json.new nodes.json; mv hy2-priority.new hy2-priority', timeout=30)
+        ssh('umask 077; mkdir -p /tmp/happvpn; cat >> /tmp/happvpn/hy2-latency.tsv',
+            stdin=''.join(f'{node["tag"]}\t{delay}\t{node["lastTry"]}\n'
+                          for node, _, delay in verified).encode(), timeout=20)
+    finally:
+        restore = 'printf auto > /etc/happvpn/selection-mode; ' if old_selection == 'auto' else ''
+        ssh(restore + 'rm -rf /etc/happvpn/hy2-profiles.stage; '
+            'rm -f /etc/happvpn/nodes.json.new /etc/happvpn/hy2-priority.new', timeout=15)
     note = (f'{len(verified)} yeni yedek doğrulandı; çalışan VPN profili korundu.'
             if old_exit_worked else
             f'{len(verified)} yeni yedek doğrulandı; eski VPN çıkışı çalışmıyordu.')
@@ -1450,8 +1541,12 @@ printf '\n__MEMINFO__\n'; cat /proc/meminfo'''
         configured = set(sections.get('HY2CONFIGURED', '').splitlines())
         verified_hy2 = set(sections.get('HY2PRIORITY', '').splitlines())
     hy2_latency = {}
+    scanned = False
     for line in sections.get('HY2LATENCY', '').splitlines():
         parts = line.split('\t')
+        if len(parts) == 2 and parts[0] == 'scan' and parts[1].isdigit():
+            scanned = 0 <= time.time() - int(parts[1]) <= 1800
+            continue
         if len(parts) == 3 and re.fullmatch(r'(?:hy2|ss)-[a-z0-9-]+', parts[0]):
             try:
                 delay, measured = int(parts[1]), int(parts[2])
@@ -1464,7 +1559,8 @@ printf '\n__MEMINFO__\n'; cat /proc/meminfo'''
     vpn_running = len(system) >= 2 and system[1].strip() == 'ready'
     for node in nodes:
         if sing_mode:
-            node['alive'] = node['tag'] in verified_hy2
+            # after a 5-min scan (probe-latency.sh), "working" means it answered within 30 min
+            node['alive'] = node['tag'] in (hy2_latency if scanned else verified_hy2)
             if node['tag'] in hy2_latency:
                 node['delay'], node['lastTry'] = hy2_latency[node['tag']]
             else:
@@ -1651,12 +1747,20 @@ def _select_best_sing():
         results.sort()
         if not results:
             raise RuntimeError('Çalışan sunucu bulunamadı; önceki profil korundu.')
+        all_servers = [config['outbounds'][0] for config in configs.values()]
+        for tag, config in configs.items():
+            # profiles saved by older versions have no probe ports yet
+            if not any(i['tag'].startswith('probe:') for i in config['inbounds']):
+                ssh(f'umask 077; cat > /etc/happvpn/hy2-profiles/{tag}.json',
+                    stdin=json.dumps(_with_probe_ports(config, all_servers),
+                                     separators=(',', ':')).encode(), timeout=20)
         best_ms, best_tag = results[0]
         active_tag = best_tag
         exit_ip = None
         if len(results) >= 2:
-            auto = _sing_auto_config([configs[tag]['outbounds'][0]
-                                      for _, tag in results[:AUTO_GROUP_SIZE]])
+            auto = _with_probe_ports(_sing_auto_config([configs[tag]['outbounds'][0]
+                                                        for _, tag in results[:AUTO_GROUP_SIZE]]),
+                                     all_servers)
             ssh('umask 077; cat > /etc/happvpn/hy2-profiles/auto.json',
                 stdin=json.dumps(auto, separators=(',', ':')).encode(), timeout=20)
             try:
@@ -1681,6 +1785,20 @@ def _select_best_sing():
         raise
     emit({'ok': True, 'exitIP': exit_ip, 'tag': best_tag,
           'note': f'{len(results)}/{len(tags)} sunucu çalışıyor; en hızlısı ({best_ms} ms) seçildi.'})
+
+
+def restart_vpn():
+    if ssh('cat /etc/happvpn/mode 2>/dev/null || echo vpn').decode().strip() != 'vpn':
+        raise ValueError('Normal internet modunda VPN kapalı; önce VPN moduna geçin.')
+    if not sing_backend():
+        ssh('/etc/init.d/happ-ss restart', timeout=45)
+        emit({'ok': True, 'note': 'Router VPN yeniden başlatıldı.'})
+        return
+    ssh('/etc/init.d/happ-sing restart', timeout=30)
+    _wait_sing_ready()
+    exit_ip = _sing_exit_probe_retry()
+    emit({'ok': True, 'exitIP': exit_ip,
+          'note': 'Router VPN yeniden başlatıldı; aynı sunucu ayarıyla bağlandı.'})
 
 
 def select_node(tag=None):
@@ -1802,7 +1920,7 @@ def main():
                                             'mode-vpn', 'mode-direct', 'install', 'logs',
                                             'backup-list', 'backup-now', 'backup-read',
                                             'select-node', 'auto-node', 'append-backup',
-                                            'block-device', 'unblock-device'])
+                                            'block-device', 'unblock-device', 'restart-vpn'])
     parser.add_argument('--url')
     parser.add_argument('--expires', type=int)
     parser.add_argument('--tag')
@@ -1848,6 +1966,8 @@ def main():
             select_node(args.tag)
         elif args.command == 'auto-node':
             select_node()
+        elif args.command == 'restart-vpn':
+            restart_vpn()
         elif args.command in ('block-device', 'unblock-device'):
             set_device_blocked(args.mac, args.command == 'block-device')
     except Exception as exc:

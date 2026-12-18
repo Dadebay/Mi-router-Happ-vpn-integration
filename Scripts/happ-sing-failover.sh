@@ -7,9 +7,8 @@ LOCK=/tmp/happ-sing-failover.lock
 FAILURES=/tmp/happ-sing-failures
 STATE=/tmp/happ-sing-state
 
+# router-event.sh keeps $STATE and drops repeats, so every caller shares one state.
 record_state() {
-    [ "$(cat "$STATE" 2>/dev/null || true)" = "$1" ] && return 0
-    printf '%s' "$1" > "$STATE"
     "$BASE/router-event.sh" "$1" "${2:-}"
 }
 
@@ -27,6 +26,8 @@ trap 'rm -rf "$LOCK"' EXIT HUP INT TERM
 
 [ "$(cat "$BASE/mode" 2>/dev/null || true)" = vpn ] || exit 0
 [ "$(cat "$BASE/selection-mode" 2>/dev/null || true)" = auto ] || exit 0
+# While the boot script is still starting sing-box, a check here only logs a false vpn-unavailable.
+[ -n "${HAPP_FROM_BOOT:-}" ] || ! ps | grep -q '[h]app-sing-delayed-start' || exit 0
 if ! ifstatus wan 2>/dev/null | grep -q '"up": true'; then
     record_state wan-down
     exit 0
@@ -82,7 +83,7 @@ case "$failures" in ''|*[!0-9]*) failures=0 ;; esac
 failures=$((failures + 1))
 printf '%s\n' "$failures" > "$FAILURES"
 current=$(cat "$BASE/active-outbound" 2>/dev/null || true)
-# The urltest group moves off a dead server itself (1 min checks); give it 3 minutes first.
+# The urltest group moves off a dead server itself (30 s checks); give it 3 minutes first.
 threshold=2
 [ "$current" = auto ] && threshold=3
 [ "$failures" -ge "$threshold" ] || exit 0

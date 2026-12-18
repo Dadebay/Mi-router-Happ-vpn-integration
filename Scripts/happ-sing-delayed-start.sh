@@ -42,7 +42,7 @@ while [ "$attempt" -lt 90 ]; do
         # Three failed boot probes already establish a failed active exit.
         # Let the shared failover script try saved alternatives immediately.
         printf '1\n' > /tmp/happ-sing-failures
-        /etc/happvpn/happ-sing-failover.sh || true
+        HAPP_FROM_BOOT=1 /etc/happvpn/happ-sing-failover.sh || true
         exit 1
     fi
     sleep 2

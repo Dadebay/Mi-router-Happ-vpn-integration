@@ -5,6 +5,11 @@ case "$event" in
     boot|profile-missing|wan-wait|wan-down|wan-ready|vpn-start|vpn-start-failed|vpn-ready|vpn-start-timeout|vpn-unavailable|vpn-recovered|vpn-probe-failed|vpn-switched|vpn-all-failed) ;;
     *) exit 2 ;;
 esac
+# Shared with happ-sing-failover.sh: drop a repeat of the last event (e.g. wan-ready from
+# both the hotplug hook and the failover check).
+state=/tmp/happ-sing-state
+[ "$(cat "$state" 2>/dev/null)" = "$event" ] && exit 0
+printf '%s' "$event" > "$state"
 detail=$(printf '%s' "${2:-}" | tr -c 'A-Za-z0-9._:-' '_' | cut -c 1-64)
 uptime=$(cut -d . -f 1 /proc/uptime 2>/dev/null)
 line="$(date -u +%Y-%m-%dT%H:%M:%SZ) uptime=${uptime:-0}s event=$event ${detail}"
