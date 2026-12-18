@@ -160,5 +160,30 @@
     <string name="report_open_failed">Could not open email app or create report.</string>
     <string name="hwid_label">HWID: %1$s</string>
     <string name="hwid_hint">Give this ID to your VPN provider to activate the router.</string>
+    <string name="hwid_edit_hint">Tap the HWID to enter the one your provider gave you (empty = this phone\'s own). Long-press to copy. Re-add servers after changing it.</string>
+    <string name="hwid_saved">HWID saved.</string>
+    <string name="hwid_invalid">Invalid HWID: no spaces, at most 128 characters.</string>
     <string name="hwid_copied">HWID copied.</string>
+    <string name="phone_vpn_title">Phone VPN</string>
+    <string name="phone_vpn_hint">Connect this phone directly, without the router.</string>
+    <string name="phone_vpn_open">Open phone VPN</string>
+    <string name="phone_vpn_on">Connected</string>
+    <string name="phone_vpn_off">Not connected</string>
+    <string name="phone_vpn_connecting">Connecting…</string>
+    <string name="phone_vpn_connect">Connect</string>
+    <string name="phone_vpn_disconnect">Disconnect</string>
+    <string name="phone_vpn_permission">VPN permission was not granted.</string>
+    <string name="phone_vpn_auto">Automatic (fastest)</string>
+    <string name="phone_vpn_servers">Servers</string>
+    <string name="phone_vpn_paste_hint">Paste a happ://crypt5 link, a subscription address, or ss:// / hysteria2:// / vless:// links (one per line)</string>
+    <string name="phone_vpn_add">Add</string>
+    <string name="phone_vpn_from_router">Get servers from router</string>
+    <string name="phone_vpn_clear">Clear list</string>
+    <string name="phone_vpn_added">%d servers added.</string>
+    <string name="phone_vpn_empty">Add a server first.</string>
+    <string name="phone_vpn_ping">Ping</string>
+    <string name="phone_vpn_add_server">Add server</string>
+    <string name="phone_vpn_timeout">no reply</string>
+    <string name="phone_vpn_stats">↓ %1$s/s  ↑ %2$s/s  ·  Used %3$s</string>
+    <string name="phone_vpn_log">Log</string>
 </resources>

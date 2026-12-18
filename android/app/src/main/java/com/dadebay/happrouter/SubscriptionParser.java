@@ -37,6 +37,15 @@ final class SubscriptionParser {
     }
 
     static volatile String deviceHwid = "";
+    static final String PREF_CUSTOM_HWID = "custom_hwid";
+
+    /** User-typed HWID; it goes into an HTTP header, so no spaces or control characters. */
+    static String checkHwid(String value) {
+        value = value.trim();
+        if (!value.isEmpty() && !value.matches("[\\x21-\\x7e]{1,128}"))
+            throw new IllegalArgumentException("HWID geçersiz.");
+        return value;
+    }
     private static final Set<String> METHODS = new HashSet<>(Arrays.asList(
             "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
             "xchacha20-ietf-poly1305", "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",

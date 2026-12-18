@@ -102,8 +102,6 @@ public final class MainActivity extends AppLanguage.Screen {
         identity = new DeviceIdentity(this);
         secrets = new SecretPrefs(this);
         gateway = new RouterGateway(this, identity);
-        try { SubscriptionParser.deviceHwid = SubscriptionParser.hwid(this); }
-        catch (Exception ignored) { /* SHA-256 always exists; empty id only if that breaks. */ }
         buildScreen();
         firstInput.setText(secrets.read("first"));
         secondInput.setText(secrets.read("second"));
@@ -151,6 +149,14 @@ public final class MainActivity extends AppLanguage.Screen {
         guide.addView(guideHint);
         guide.addView(button(getString(R.string.open_guide), false,
                 () -> startActivity(new Intent(this, GuideActivity.class))));
+
+        LinearLayout phoneVpn = card(page);
+        phoneVpn.addView(text(getString(R.string.phone_vpn_title), 17, DARK, Typeface.BOLD));
+        TextView phoneVpnHint = text(getString(R.string.phone_vpn_hint), 13, MUTED, Typeface.NORMAL);
+        phoneVpnHint.setPadding(0, dp(5), 0, dp(9));
+        phoneVpn.addView(phoneVpnHint);
+        phoneVpn.addView(button(getString(R.string.phone_vpn_open), true,
+                () -> startActivity(new Intent(this, PhoneVpnActivity.class))));
 
         LinearLayout addressCard = card(page);
         addressCard.addView(text(getString(R.string.router_address), 17, DARK, Typeface.BOLD));

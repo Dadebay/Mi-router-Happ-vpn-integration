@@ -160,5 +160,30 @@
     <string name="report_open_failed">Не удалось открыть почту или создать отчёт.</string>
     <string name="hwid_label">HWID: %1$s</string>
     <string name="hwid_hint">Передайте этот ID поставщику VPN для активации роутера.</string>
+    <string name="hwid_edit_hint">Нажмите на HWID, чтобы ввести выданный поставщиком (пусто = собственный ID телефона). Долгое нажатие — копировать. После смены добавьте серверы заново.</string>
+    <string name="hwid_saved">HWID сохранён.</string>
+    <string name="hwid_invalid">Неверный HWID: без пробелов, не более 128 символов.</string>
     <string name="hwid_copied">HWID скопирован.</string>
+    <string name="phone_vpn_title">VPN телефона</string>
+    <string name="phone_vpn_hint">Подключить этот телефон напрямую, без роутера.</string>
+    <string name="phone_vpn_open">Открыть VPN телефона</string>
+    <string name="phone_vpn_on">Подключено</string>
+    <string name="phone_vpn_off">Не подключено</string>
+    <string name="phone_vpn_connecting">Подключение…</string>
+    <string name="phone_vpn_connect">Подключить</string>
+    <string name="phone_vpn_disconnect">Отключить</string>
+    <string name="phone_vpn_permission">Разрешение VPN не выдано.</string>
+    <string name="phone_vpn_auto">Автоматически (самый быстрый)</string>
+    <string name="phone_vpn_servers">Серверы</string>
+    <string name="phone_vpn_paste_hint">Вставьте ссылку happ://crypt5, адрес подписки или ссылки ss:// / hysteria2:// / vless:// (по одной в строке)</string>
+    <string name="phone_vpn_add">Добавить</string>
+    <string name="phone_vpn_from_router">Взять серверы с роутера</string>
+    <string name="phone_vpn_clear">Очистить список</string>
+    <string name="phone_vpn_added">Добавлено серверов: %d.</string>
+    <string name="phone_vpn_empty">Сначала добавьте сервер.</string>
+    <string name="phone_vpn_ping">Пинг</string>
+    <string name="phone_vpn_add_server">Добавить сервер</string>
+    <string name="phone_vpn_timeout">нет ответа</string>
+    <string name="phone_vpn_stats">↓ %1$s/s  ↑ %2$s/s  ·  Всего %3$s</string>
+    <string name="phone_vpn_log">Журнал</string>
 </resources>

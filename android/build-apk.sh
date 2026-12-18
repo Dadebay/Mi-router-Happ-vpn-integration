@@ -32,10 +32,14 @@ if [ ! -s "$signing" ]; then
         "$keystore" "$password" "$password" > "$signing"
     unset HAPP_ANDROID_SIGNING_PASSWORD password
 fi
+test -s app/libs/libbox.aar || ./build-libbox.sh
+cp ../Scripts/crypt5-keys.json app/src/main/assets/crypt5-keys.json
 cp "$signing" signing.properties
 chmod 600 signing.properties
 
-./gradlew :app:assembleRelease
+./gradlew :app:assembleRouterRelease :app:assembleVpnRelease :app:assemblePersonalRelease
 mkdir -p ../dist
-cp app/build/outputs/apk/release/app-release.apk ../dist/HappRouter-Android.apk
-shasum -a 256 ../dist/HappRouter-Android.apk
+cp app/build/outputs/apk/router/release/app-router-release.apk ../dist/HappRouter-Android.apk
+cp app/build/outputs/apk/vpn/release/app-vpn-release.apk ../dist/PhoneVPN-Android.apk
+cp app/build/outputs/apk/personal/release/app-personal-release.apk ../dist/PersonalVPN-Android.apk
+shasum -a 256 ../dist/HappRouter-Android.apk ../dist/PhoneVPN-Android.apk ../dist/PersonalVPN-Android.apk

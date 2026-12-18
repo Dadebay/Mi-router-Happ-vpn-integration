@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_label" translatable="false">Mine VPN</string>
+    <bool name="vpn_only">true</bool>
+</resources>

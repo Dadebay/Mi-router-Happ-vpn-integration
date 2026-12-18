@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_label" translatable="false">HappRouter</string>
+    <bool name="vpn_only">false</bool>
+</resources>

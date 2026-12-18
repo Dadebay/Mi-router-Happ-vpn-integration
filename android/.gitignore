@@ -6,3 +6,6 @@ signing.properties
 app/src/main/assets/router_known_hosts
 *.keystore
 *.jks
+app/libs/libbox.aar
+app/src/vpn/assets/router_servers.txt
+app/src/main/assets/crypt5-keys.json

@@ -160,5 +160,30 @@
     <string name="report_open_failed">E-poçtany açyp ýa-da hasabaty döredip bolmady.</string>
     <string name="hwid_label">HWID: %1$s</string>
     <string name="hwid_hint">Routeri işjeňleşdirmek üçin bu ID-ni VPN üpjün edijisine beriň.</string>
+    <string name="hwid_edit_hint">Üpjün edijiniň beren HWID-ini girizmek üçin HWID-e basyň (boş = telefonyň öz ID-si). Göçürmek üçin uzak basyň. Üýtgedeniňizden soň serwerleri täzeden goşuň.</string>
+    <string name="hwid_saved">HWID ýatda saklandy.</string>
+    <string name="hwid_invalid">HWID nädogry: boşluksyz, iň köp 128 nyşan.</string>
     <string name="hwid_copied">HWID göçürildi.</string>
+    <string name="phone_vpn_title">Telefon VPN</string>
+    <string name="phone_vpn_hint">Bu telefony routersiz, göni birikdiriň.</string>
+    <string name="phone_vpn_open">Telefon VPN-i aç</string>
+    <string name="phone_vpn_on">Birikdirildi</string>
+    <string name="phone_vpn_off">Birikdirilmedi</string>
+    <string name="phone_vpn_connecting">Birikdirilýär…</string>
+    <string name="phone_vpn_connect">Birikdir</string>
+    <string name="phone_vpn_disconnect">Öçür</string>
+    <string name="phone_vpn_permission">VPN rugsady berilmedi.</string>
+    <string name="phone_vpn_auto">Awtomatik (iň çalt)</string>
+    <string name="phone_vpn_servers">Serwerler</string>
+    <string name="phone_vpn_paste_hint">happ://crypt5 salgysyny, abuna salgysyny ýa-da ss:// / hysteria2:// / vless:// baglanyşyklaryny goýuň (her setirde biri)</string>
+    <string name="phone_vpn_add">Goş</string>
+    <string name="phone_vpn_from_router">Routerden serwerleri al</string>
+    <string name="phone_vpn_clear">Sanawy arassala</string>
+    <string name="phone_vpn_added">%d serwer goşuldy.</string>
+    <string name="phone_vpn_empty">Ilki serwer goşuň.</string>
+    <string name="phone_vpn_ping">Ping</string>
+    <string name="phone_vpn_add_server">Serwer goş</string>
+    <string name="phone_vpn_timeout">jogap ýok</string>
+    <string name="phone_vpn_stats">↓ %1$s/s  ↑ %2$s/s  ·  Jemi %3$s</string>
+    <string name="phone_vpn_log">Žurnal</string>
 </resources>

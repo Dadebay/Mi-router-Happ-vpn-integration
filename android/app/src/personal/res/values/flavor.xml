@@ -1,0 +1,5 @@
+<resources>
+    <!-- No bundled servers: the user pastes their own happ://crypt5 or subscription link. -->
+    <string name="app_label" translatable="false">Happ VPN 2.0</string>
+    <bool name="vpn_only">true</bool>
+</resources>
