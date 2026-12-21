@@ -13,3 +13,6 @@ Tools/xray-validator
 *credentials*
 Fonts/
 dist/
+windows/.cache/
+windows/app/assets/
+windows/app/*.syso

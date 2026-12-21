@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --bg:#0f1420; --card:#181f2e; --line:#263048; --text:#e8ecf5; --muted:#8a94ab; --green:#22c55e; --accent:#4f7cff; --red:#ef4444; --amber:#f59e0b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px "Segoe UI Variable","Segoe UI",sans-serif; user-select:none; }
+  main { padding:16px 18px 24px; }
+  header { display:flex; align-items:center; justify-content:space-between; }
+  h1 { font-size:18px; margin:0; font-weight:600; }
+  .langs button { background:none; border:1px solid var(--line); color:var(--muted); border-radius:8px; padding:3px 8px; margin-left:4px; cursor:pointer; font:inherit; font-size:12px; }
+  .langs button.on { color:var(--text); border-color:var(--accent); }
+  .hero { text-align:center; padding:22px 0 14px; }
+  #power { width:150px; height:150px; border-radius:50%; border:none; cursor:pointer; background:radial-gradient(circle at 50% 40%,#2a3550,#1b2233); box-shadow:0 0 0 6px #1b2233, 0 0 0 7px var(--line); color:var(--muted); transition:.25s; }
+  #power svg { width:56px; height:56px; }
+  #power.on { color:#fff; background:radial-gradient(circle at 50% 40%,#2fd46b,#16a34a); box-shadow:0 0 0 6px #14532d, 0 0 40px #22c55e66; }
+  #power.connecting { color:var(--amber); animation:pulse 1.2s infinite; }
+  @keyframes pulse { 50% { box-shadow:0 0 0 6px #1b2233, 0 0 30px #f59e0b55; } }
+  #power:focus-visible, button:focus-visible, textarea:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  #status { font-size:17px; font-weight:600; margin-top:14px; }
+  #ip { color:var(--muted); font-size:12px; margin-top:4px; min-height:16px; user-select:text; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px 14px; margin-top:12px; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .title { font-weight:600; }
+  .muted { color:var(--muted); font-size:12px; }
+  .btn { background:#243150; color:var(--text); border:none; border-radius:9px; padding:7px 12px; cursor:pointer; font:inherit; font-size:13px; }
+  .btn.primary { background:var(--accent); }
+  .btn.ghost { background:none; color:var(--muted); }
+  .btn:disabled { opacity:.5; cursor:default; }
+  #servers { max-height:250px; overflow:auto; margin:8px -6px 0; }
+  .srv { display:flex; align-items:center; gap:10px; padding:8px 6px; border-radius:9px; cursor:pointer; }
+  .srv:hover { background:#1f2840; }
+  .srv.sel { background:#22305a; }
+  .srv .dot { width:9px; height:9px; border-radius:50%; border:2px solid var(--muted); flex:none; }
+  .srv.sel .dot { border-color:var(--accent); background:var(--accent); }
+  .srv .name { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .srv .kind { color:var(--muted); font-size:11px; }
+  .ms { font-size:12px; min-width:52px; text-align:right; }
+  .good { color:var(--green); } .mid { color:var(--amber); } .bad { color:var(--red); }
+  textarea, input { width:100%; background:#0f1420; color:var(--text); border:1px solid var(--line); border-radius:9px; padding:8px; font:12px Consolas,monospace; user-select:text; }
+  textarea { height:64px; resize:vertical; margin:8px 0; }
+  #hwid { font:13px Consolas,monospace; user-select:text; word-break:break-all; }
+  .actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .bar { height:8px; background:#0f1420; border-radius:6px; overflow:hidden; margin:8px 0 6px; }
+  .bar div { height:100%; background:var(--green); border-radius:6px; }
+  #live { color:var(--muted); font-size:12px; margin-top:6px; min-height:16px; font-variant-numeric:tabular-nums; }
+  #toast { position:fixed; left:16px; right:16px; bottom:16px; padding:10px 12px; border-radius:10px; background:#1f2b45; display:none; font-size:13px; user-select:text; max-height:40%; overflow:auto; }
+  #toast.err { background:#4a1d24; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Happ VPN 2.0</h1>
+    <div class="langs"><button data-l="tk">TM</button><button data-l="ru">RU</button><button data-l="en">EN</button></div>
+  </header>
+
+  <div class="hero">
+    <button id="power" aria-label="VPN">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 7.2a8 8 0 1 0 11.4 0"/></svg>
+    </button>
+    <div id="status"></div>
+    <div id="ip"></div>
+    <div id="live"></div>
+  </div>
+
+  <div class="card" id="usageCard" style="display:none">
+    <div class="row"><span class="title" data-t="traffic"></span><span id="usedText"></span></div>
+    <div class="bar"><div id="usedBar"></div></div>
+    <div class="row muted"><span id="leftText"></span><span id="expireText"></span></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><span class="title" data-t="servers"></span><button class="btn" id="ping" data-t="ping"></button></div>
+    <div id="servers"></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><span class="title" data-t="sub"></span><span class="muted" id="subs"></span></div>
+    <textarea id="link" spellcheck="false"></textarea>
+    <div class="actions">
+      <button class="btn primary" id="add" data-t="add"></button>
+      <button class="btn" id="refresh" data-t="refresh"></button>
+      <button class="btn ghost" id="clear" data-t="clear"></button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row"><span class="title">HWID</span><span class="muted" id="hwidKind"></span></div>
+    <div id="hwid" style="margin:6px 0 8px"></div>
+    <div class="muted" data-t="hwidHint" style="margin-bottom:8px"></div>
+    <div class="actions">
+      <button class="btn" id="copy" data-t="copy"></button>
+      <button class="btn" id="edit" data-t="edit"></button>
+    </div>
+    <div id="hwidEdit" style="display:none;margin-top:8px">
+      <input id="hwidInput" spellcheck="false">
+      <div class="actions" style="margin-top:6px">
+        <button class="btn primary" id="hwidSave" data-t="save"></button>
+        <button class="btn ghost" id="hwidReset" data-t="reset"></button>
+      </div>
+    </div>
+  </div>
+</main>
+<div id="toast" role="status"></div>
+
+<script>
+const T = {
+  tk: { on:"Birikdirildi", off:"Birikdirilmedi", connecting:"Birikdirilýär…", servers:"Serwerler", ping:"Ping", pinging:"Barlanýar…",
+        auto:"Awtomatik (iň çalt)", sub:"Abuna (Happ link)", hint:"happ://crypt5 salgysyny, abuna salgysyny ýa-da ss:// / hysteria2:// / vless:// baglanyşyklaryny goýuň",
+        add:"Goş", adding:"Ýüklenýär…", refresh:"Täzele", clear:"Arassala", subs:"abuna: ", copy:"Göçür", edit:"Üýtget", save:"Ýatda sakla", reset:"Öz HWID",
+        hwidHint:"Abuna bu ID bilen baglanýar. Üpjün ediji başga HWID beren bolsa, «Üýtget» basyň we soň «Täzele».",
+        own:"bu kompýuteriňki", custom:"el bilen girizilen", copied:"HWID göçürildi.", saved:"HWID ýatda saklandy.", noreply:"jogap ýok", empty:"Ilki link goýuň.", confirmClear:"Ähli abunalar pozulsynmy?", traffic:"Trafik", unlimited:"çäksiz", left:"galdy", until:"möhleti", days:"gün", expired:"möhleti gutardy", session:"bu birikmede" },
+  ru: { on:"Подключено", off:"Не подключено", connecting:"Подключение…", servers:"Серверы", ping:"Пинг", pinging:"Проверка…",
+        auto:"Автоматически (самый быстрый)", sub:"Подписка (ссылка Happ)", hint:"Вставьте ссылку happ://crypt5, адрес подписки или ссылки ss:// / hysteria2:// / vless://",
+        add:"Добавить", adding:"Загрузка…", refresh:"Обновить", clear:"Очистить", subs:"подписок: ", copy:"Копировать", edit:"Изменить", save:"Сохранить", reset:"Свой HWID",
+        hwidHint:"Подписка привязана к этому ID. Если поставщик дал другой HWID, нажмите «Изменить», затем «Обновить».",
+        own:"этого компьютера", custom:"введён вручную", copied:"HWID скопирован.", saved:"HWID сохранён.", noreply:"нет ответа", empty:"Сначала вставьте ссылку.", confirmClear:"Удалить все подписки?", traffic:"Трафик", unlimited:"безлимит", left:"осталось", until:"до", days:"дн.", expired:"срок истёк", session:"за сеанс" },
+  en: { on:"Connected", off:"Not connected", connecting:"Connecting…", servers:"Servers", ping:"Ping", pinging:"Testing…",
+        auto:"Automatic (fastest)", sub:"Subscription (Happ link)", hint:"Paste a happ://crypt5 link, a subscription address or ss:// / hysteria2:// / vless:// links",
+        add:"Add", adding:"Loading…", refresh:"Refresh", clear:"Clear", subs:"subscriptions: ", copy:"Copy", edit:"Edit", save:"Save", reset:"Own HWID",
+        hwidHint:"Your subscription is bound to this ID. If your provider gave you another HWID, press Edit, then Refresh.",
+        own:"this PC's own", custom:"entered by hand", copied:"HWID copied.", saved:"HWID saved.", noreply:"no reply", empty:"Paste a link first.", confirmClear:"Remove all subscriptions?", traffic:"Traffic", unlimited:"unlimited", left:"left", until:"until", days:"days", expired:"expired", session:"this session" },
+};
+let S = { status:"off", servers:[], lang:"" }, lang = "tk";
+const $ = id => document.getElementById(id);
+const t = k => T[lang][k] || k;
+const size = b => { const u = ["B","KB","MB","GB","TB"]; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (i ? b.toFixed(b < 10 ? 2 : 1) : b) + " " + u[i]; };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function render(s) {
+  S = s; lang = T[s.lang] ? s.lang : "tk";
+  document.querySelectorAll("[data-t]").forEach(e => e.textContent = t(e.dataset.t));
+  document.querySelectorAll(".langs button").forEach(b => b.classList.toggle("on", b.dataset.l === lang));
+  $("link").placeholder = t("hint");
+  $("power").className = s.status;
+  $("power").disabled = s.busy === "connect";
+  $("status").textContent = t(s.status);
+  $("ip").textContent = s.ip || "";
+  $("live").textContent = s.status === "on" ? `↓ ${size(s.down)}/s   ↑ ${size(s.up)}/s   ·   ${size(s.session)} ${t("session")}` : "";
+  const u = s.usage;
+  $("usageCard").style.display = u ? "block" : "none";
+  if (u) {
+    const used = u.upload + u.download;
+    $("usedText").textContent = size(used) + " / " + (u.total ? size(u.total) : t("unlimited"));
+    $("usedBar").style.width = u.total ? Math.min(100, used / u.total * 100) + "%" : "0";
+    $("usedBar").style.background = u.total && used / u.total > 0.9 ? "var(--red)" : "var(--green)";
+    $("leftText").textContent = u.total ? size(Math.max(0, u.total - used)) + " " + t("left") : "";
+    const days = Math.ceil((u.expire * 1000 - Date.now()) / 864e5);
+    $("expireText").textContent = !u.expire ? "" : days < 0 ? t("expired")
+      : t("until") + " " + new Date(u.expire * 1000).toLocaleDateString() + " (" + days + " " + t("days") + ")";
+  }
+  $("ping").textContent = s.busy === "ping" ? t("pinging") : t("ping");
+  $("add").textContent = s.busy === "add" ? t("adding") : t("add");
+  ["ping","add","refresh"].forEach(id => $(id).disabled = !!s.busy);
+  $("subs").textContent = s.subs ? t("subs") + s.subs : "";
+  $("hwid").textContent = s.hwid;
+  $("hwidKind").textContent = s.customHwid ? t("custom") : t("own");
+  const rows = [{ tag:"", label:t("auto"), type:"", delay:0 }].concat(s.servers.map(x => ({ ...x, label:x.tag })));
+  const ok = s.servers.some(x => x.tag === s.selected) ? s.selected : "";
+  $("servers").innerHTML = rows.map(r => {
+    const ms = r.delay > 0 ? `<span class="ms ${r.delay < 300 ? "good" : r.delay < 800 ? "mid" : "bad"}">${r.delay} ms</span>`
+             : r.delay < 0 ? `<span class="ms bad">${t("noreply")}</span>` : `<span class="ms"></span>`;
+    return `<div class="srv ${r.tag === ok ? "sel" : ""}" data-tag="${esc(r.tag)}" tabindex="0"><span class="dot"></span>
+      <span class="name">${esc(r.label)}</span><span class="kind">${esc(r.type)}</span>${ms}</div>`;
+  }).join("");
+}
+
+let timer;
+function toast(msg, err) {
+  const el = $("toast");
+  if (!err && msg.startsWith("+")) msg = msg.slice(1) + " ✓";
+  el.textContent = msg; el.className = err ? "err" : ""; el.style.display = "block";
+  clearTimeout(timer); timer = setTimeout(() => el.style.display = "none", err ? 9000 : 3000);
+}
+
+const act = (a, v = "") => call(a, v).catch(e => toast(String(e), true));
+$("power").onclick = () => act(S.status === "off" ? "connect" : "disconnect");
+$("ping").onclick = () => act("ping");
+$("add").onclick = () => { const v = $("link").value.trim(); if (!v) return toast(t("empty"), true); act("add", v); $("link").value = ""; };
+$("refresh").onclick = () => act("refresh");
+$("clear").onclick = () => { if (confirm(t("confirmClear"))) act("clear"); };
+$("servers").onclick = e => { const r = e.target.closest(".srv"); if (r) act("select", r.dataset.tag); };
+$("servers").onkeydown = e => { const r = e.target.closest(".srv"); if (r && (e.key === "Enter" || e.key === " ")) act("select", r.dataset.tag); };
+document.querySelectorAll(".langs button").forEach(b => b.onclick = () => { act("lang", b.dataset.l); render({ ...S, lang:b.dataset.l }); });
+$("copy").onclick = () => navigator.clipboard.writeText(S.hwid).then(() => toast(t("copied")));
+$("edit").onclick = () => { $("hwidEdit").style.display = "block"; $("hwidInput").value = S.customHwid ? S.hwid : ""; $("hwidInput").focus(); };
+$("hwidSave").onclick = () => call("hwid", $("hwidInput").value).then(() => { $("hwidEdit").style.display = "none"; toast(t("saved")); }).catch(e => toast(String(e), true));
+$("hwidReset").onclick = () => call("hwid", "").then(() => { $("hwidEdit").style.display = "none"; toast(t("saved")); });
+act("state");
+</script>
+</body>
+</html>
