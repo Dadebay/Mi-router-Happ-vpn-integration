@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -102,6 +103,10 @@ func TestConfigAndFragment(t *testing.T) {
 	var c map[string]any
 	if err != nil || json.Unmarshal(raw, &c) != nil || c["route"].(map[string]any)["final"] != "A" {
 		t.Fatalf("config %s %v", raw, err)
+	}
+	if !strings.Contains(string(raw), `{"action":"reject","network":"udp","port":443}`) ||
+		!strings.Contains(string(raw), `"type":"https"`) {
+		t.Fatalf("QUIC not refused or DNS not DoH: %s", raw)
 	}
 }
 

@@ -690,16 +690,21 @@ func diag() {
 	defer a.stop()
 	time.Sleep(5 * time.Second)
 	client := &http.Client{Timeout: 15 * time.Second}
-	for _, u := range []string{"https://ipinfo.io/ip", "https://www.youtube.com/generate_204", "https://www.google.com/generate_204"} {
-		start := time.Now()
-		resp, err := client.Get(u)
-		if err != nil {
-			fmt.Println(u, "FAIL", err)
-			continue
+	// Three rounds, fresh connections each time: round 1 is the cold start, later rounds are what browsing feels like.
+	client.Transport = &http.Transport{DisableKeepAlives: true}
+	for round := 1; round <= 3; round++ {
+		for _, u := range []string{"https://ipinfo.io/ip", "https://www.youtube.com/generate_204", "https://www.google.com/generate_204",
+			"https://i.ytimg.com/generate_204", "https://telegram.org/"} {
+			start := time.Now()
+			resp, err := client.Get(u)
+			if err != nil {
+				fmt.Println(round, u, "FAIL", err)
+				continue
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+			resp.Body.Close()
+			fmt.Println(round, u, resp.StatusCode, time.Since(start).Round(time.Millisecond), strings.TrimSpace(string(body)))
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
-		resp.Body.Close()
-		fmt.Println(u, resp.StatusCode, time.Since(start).Round(time.Millisecond), strings.TrimSpace(string(body)))
 	}
 	ips, err := net.LookupHost("www.youtube.com")
 	fmt.Println("dns youtube:", ips, err)

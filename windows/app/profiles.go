@@ -342,6 +342,8 @@ func Config(profiles []Outbound, selected string, apiPort int, secret string, di
 	rules := []any{
 		map[string]any{"action": "sniff"},
 		map[string]any{"protocol": "dns", "action": "hijack-dns"},
+		// QUIC over the proxy stalls Chrome/YouTube before it falls back; refusing it makes them use TCP at once.
+		map[string]any{"network": "udp", "port": 443, "action": "reject"},
 		map[string]any{"ip_is_private": true, "outbound": "direct"},
 	}
 	if len(directIPs) > 0 {
@@ -350,7 +352,8 @@ func Config(profiles []Outbound, selected string, apiPort int, secret string, di
 	return json.Marshal(map[string]any{
 		"log": map[string]any{"level": "info"},
 		"dns": map[string]any{"servers": []any{
-			map[string]any{"type": "tcp", "tag": "remote", "server": "1.1.1.1", "detour": final},
+			// DoH keeps one connection through the proxy; plain TCP DNS opened one per query (~1.4 s each).
+			map[string]any{"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": final},
 			map[string]any{"type": "local", "tag": "local"}}, "final": "remote"},
 		"inbounds": []any{map[string]any{"type": "tun", "tag": "tun-in", "interface_name": "HappVPN",
 			"address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"}, "mtu": 9000,
