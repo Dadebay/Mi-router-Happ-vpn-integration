@@ -286,7 +286,8 @@ final class PhoneProfiles {
 
         JSONObject dns = new JSONObject()
                 .put("servers", new JSONArray()
-                        .put(new JSONObject().put("type", "tcp").put("tag", "remote")
+                        // DoH keeps one connection through the proxy; plain TCP DNS opened one per query.
+                        .put(new JSONObject().put("type", "https").put("tag", "remote")
                                 .put("server", "1.1.1.1").put("detour", fin))
                         .put(new JSONObject().put("type", "local").put("tag", "local")))
                 .put("final", "remote");
@@ -297,6 +298,8 @@ final class PhoneProfiles {
                 .put("rules", new JSONArray()
                         .put(new JSONObject().put("action", "sniff"))
                         .put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+                        // QUIC over the proxy stalls Chrome/Google/Instagram; refused, they use TCP at once.
+                        .put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
                         .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct")))
                 .put("final", fin).put("auto_detect_interface", true)
                 .put("default_domain_resolver", "local");

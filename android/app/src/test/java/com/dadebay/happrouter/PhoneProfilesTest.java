@@ -72,6 +72,11 @@ public class PhoneProfilesTest {
         JSONObject chosen = new JSONObject(PhoneProfiles.config(list, "A", 9095, "s"));
         assertEquals("A", chosen.getJSONObject("route").getString("final"));
         assertEquals("tun", chosen.getJSONArray("inbounds").getJSONObject(0).getString("type"));
+        assertEquals("https", chosen.getJSONObject("dns").getJSONArray("servers").getJSONObject(0).getString("type"));
+        JSONObject quic = chosen.getJSONObject("route").getJSONArray("rules").getJSONObject(2);
+        assertEquals("udp", quic.getString("network"));
+        assertEquals(443, quic.getInt("port"));
+        assertEquals("reject", quic.getString("action"));
         JSONObject test = new JSONObject(PhoneProfiles.testConfig(list, 9095, "s"));
         assertFalse(test.has("inbounds"));
         assertEquals("127.0.0.1:9095", test.getJSONObject("experimental").getJSONObject("clash_api")

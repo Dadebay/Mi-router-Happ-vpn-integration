@@ -75,6 +75,8 @@ final class CoreTests: XCTestCase {
             let config = try Profiles.config(FragmentRelay().route(list), selected: selected, logPath: "/dev/null")
             let json = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any]
             XCTAssertEqual((json?["route"] as? [String: Any])?["final"] as? String, final)
+            XCTAssertTrue(config.contains(#""type":"https""#), "DNS not DoH")
+            XCTAssertTrue(config.contains(#""action":"reject""#), "QUIC not refused")
             var error: NSError?
             XCTAssertTrue(LibboxCheckConfig(config, &error), error?.localizedDescription ?? "")
         }

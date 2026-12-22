@@ -235,7 +235,8 @@ enum Profiles {
             "log": ["level": "warn", "timestamp": true, "output": logPath] as [String: Any],
             "dns": [
                 "servers": [
-                    ["type": "tcp", "tag": "remote", "server": "1.1.1.1", "detour": final],
+                    // DoH keeps one connection through the proxy; plain TCP DNS opened one per query.
+                    ["type": "https", "tag": "remote", "server": "1.1.1.1", "detour": final],
                     ["type": "local", "tag": "local"],
                 ],
                 "final": "remote",
@@ -254,6 +255,8 @@ enum Profiles {
                 "rules": [
                     ["action": "sniff"],
                     ["protocol": "dns", "action": "hijack-dns"],
+                    // QUIC over the proxy stalls Safari/Google/Instagram; refused, they use TCP at once.
+                    ["network": "udp", "port": 443, "action": "reject"],
                     ["ip_is_private": true, "outbound": "direct"],
                 ] as [[String: Any]],
                 "final": final, "auto_detect_interface": true, "default_domain_resolver": "local",
