@@ -16,8 +16,8 @@ android {
         applicationId 'com.dadebay.happrouter'
         minSdk 26
         targetSdk 34
-        versionCode 7
-        versionName '0.5.0'
+        versionCode 8
+        versionName '0.5.1'
     }
 
     // router: full HappRouter (router management + phone VPN). vpn: phone VPN only.
