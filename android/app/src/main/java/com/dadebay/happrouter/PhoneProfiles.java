@@ -286,14 +286,15 @@ final class PhoneProfiles {
 
         JSONObject dns = new JSONObject()
                 .put("servers", new JSONArray()
-                        // DoH keeps one connection through the proxy; plain TCP DNS opened one per query.
-                        .put(new JSONObject().put("type", "https").put("tag", "remote")
+                        // Plain UDP inside the tunnel: when the one DoH connection stalled, every lookup hung with it.
+                        .put(new JSONObject().put("type", "udp").put("tag", "remote")
                                 .put("server", "1.1.1.1").put("detour", fin))
                         .put(new JSONObject().put("type", "local").put("tag", "local")))
                 .put("final", "remote");
         JSONObject tun = new JSONObject().put("type", "tun").put("tag", "tun-in")
                 .put("address", new JSONArray().put("172.19.0.1/30").put("fdfe:dcba:9876::1/126"))
-                .put("mtu", 9000).put("auto_route", true).put("strict_route", true).put("stack", "mixed");
+                // Not "mixed": its TCP goes through the kernel, and some phones route this app's replies to Wi-Fi.
+                .put("mtu", 9000).put("auto_route", true).put("strict_route", true).put("stack", "gvisor");
         JSONObject route = new JSONObject()
                 .put("rules", new JSONArray()
                         .put(new JSONObject().put("action", "sniff"))
